@@ -54,13 +54,23 @@ impl Kernel {
         shared: &Self,
         workload: [u32; 3],
     ) -> Vec<(Self, mimir::LoweringPreference)> {
+        self.schedules_for_backend(&device.capabilities().backend, element, shared, workload)
+    }
+
+    fn schedules_for_backend(
+        &self,
+        backend: &mimir::BackendCapabilities,
+        element: mimir::ir::ScalarType,
+        shared: &Self,
+        workload: [u32; 3],
+    ) -> Vec<(Self, mimir::LoweringPreference)> {
         use mimir::ir::ScalarType;
         use mimir::LoweringPreference::*;
         if self.name != "portable" {
             return vec![(self.clone(), ScalarOnly)];
         }
         let mut candidates = vec![];
-        if let mimir::BackendCapabilities::Vulkan(caps) = device.capabilities().backend {
+        if let mimir::BackendCapabilities::Vulkan(caps) = backend {
             let size = caps.subgroup_size;
             if size > 0 && caps.subgroup_size_control_enabled {
                 for property in &caps.cooperative_matrix_properties {
@@ -92,17 +102,25 @@ impl Kernel {
                 }
             }
         }
-        for tile in [TILE, 4, 16] {
-            let mut baseline = shared.clone();
-            baseline.constant_values = vec![tile];
-            baseline.block = [tile, tile, 1];
-            baseline.output_tile = [tile, tile];
-            candidates.push((baseline, ScalarOnly));
-        }
-        if let mimir::BackendCapabilities::Cuda(caps) = device.capabilities().backend {
+        if let mimir::BackendCapabilities::Cuda(caps) = backend {
             if element.is_low_precision() && caps.supports_mma_sync() {
-                // Scalar candidates stay first until timed Orin runs establish
-                // where native schedules are faster. The tuner tries all.
+                let [m, n, k] = workload;
+                for warps in [1, 2, 4] {
+                    let width = 8 * warps;
+                    let mut vectorized = self.subgroup_schedule(16, width, 16, 32 * warps);
+                    vectorized.name = "cuda-mma-vectorized";
+                    if m % 16 == 0 && n % width == 0 && k % 16 == 0 {
+                        let mut direct = vectorized.clone();
+                        direct.name = "cuda-mma-direct-output";
+                        direct.hash = if element == ScalarType::BF16 {
+                            portable::bf16_direct
+                        } else {
+                            portable::fp16_direct
+                        };
+                        candidates.push((direct, RequireNativeMatrixVectorized));
+                    }
+                    candidates.push((vectorized, RequireNativeMatrixVectorized));
+                }
                 let mut staged = self.subgroup_schedule(16, 8, 16, 32);
                 staged.name = "cuda-mma-staged";
                 candidates.push((staged, RequireNativeMatrix));
@@ -114,22 +132,6 @@ impl Kernel {
                     portable::fp16_mma_sync
                 };
                 candidates.push((explicit, RequireNativeMatrix));
-                let [m, n, k] = workload;
-                for warps in [1, 2, 4] {
-                    let width = 8 * warps;
-                    let mut vectorized = self.subgroup_schedule(16, width, 16, 32 * warps);
-                    vectorized.name = "cuda-mma-vectorized";
-                    candidates.push((vectorized.clone(), RequireNativeMatrixVectorized));
-                    if m % 16 == 0 && n % width == 0 && k % 16 == 0 {
-                        vectorized.name = "cuda-mma-direct-output";
-                        vectorized.hash = if element == ScalarType::BF16 {
-                            portable::bf16_direct
-                        } else {
-                            portable::fp16_direct
-                        };
-                        candidates.push((vectorized, RequireNativeMatrixVectorized));
-                    }
-                }
             }
             if element.is_low_precision()
                 && caps.supports_wmma()
@@ -142,6 +144,13 @@ impl Kernel {
                 }
                 candidates.push((wmma, RequireNativeMatrixVectorized));
             }
+        }
+        for tile in [TILE, 4, 16] {
+            let mut baseline = shared.clone();
+            baseline.constant_values = vec![tile];
+            baseline.block = [tile, tile, 1];
+            baseline.output_tile = [tile, tile];
+            candidates.push((baseline, ScalarOnly));
         }
         candidates
     }
@@ -350,6 +359,61 @@ mod cuda_matrix_tests {
             .unwrap();
         let spec = selected.specialize_kernel(0, constants).unwrap();
         compile_cuda(&selected, &spec, target, mode)
+    }
+
+    #[test]
+    fn cuda_default_order_prefers_native_tiles_and_keeps_scalar_candidates() {
+        use mimir::ir::ScalarType::{BF16, F16, F32};
+        use mimir::{BackendCapabilities, CudaCapabilities, LoweringPreference::*};
+
+        let kernels = variants(bf16::naive, bf16::shared, portable::bf16);
+        let ampere = target([32, 1, 1]);
+        let backend = |target: CudaTarget| {
+            BackendCapabilities::Cuda(CudaCapabilities {
+                compute_capability: target.compute_capability,
+                driver_version: target.driver_version,
+                emitted_ptx: [7, 0],
+            })
+        };
+        for (workload, name) in [
+            ([1024, 1024, 1024], "cuda-mma-direct-output"),
+            ([33, 47, 29], "cuda-mma-vectorized"),
+        ] {
+            let schedules =
+                kernels[2].schedules_for_backend(&backend(ampere), BF16, &kernels[1], workload);
+            let (first, preference) = &schedules[0];
+            assert_eq!(first.name, name);
+            assert_eq!(*preference, RequireNativeMatrixVectorized);
+            let code = compile_case(
+                first.hash,
+                &first.constant_values,
+                CudaTarget {
+                    workgroup: first.block,
+                    ..ampere
+                },
+                MatrixMode::Vectorized,
+            )
+            .unwrap();
+            assert!(code
+                .ptx
+                .contains("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"));
+            assert!(schedules
+                .last()
+                .is_some_and(|(_, mode)| *mode == ScalarOnly));
+        }
+        let volta = backend(CudaTarget {
+            compute_capability: [7, 0],
+            driver_version: 10000,
+            ..ampere
+        });
+        let fp16 = variants(fp16::naive, fp16::shared, portable::fp16);
+        let schedules = fp16[2].schedules_for_backend(&volta, F16, &fp16[1], [1024; 3]);
+        assert_eq!(schedules[0].0.name, "cuda-wmma-staged");
+        for (backend, element) in [(volta, BF16), (backend(ampere), F32)] {
+            let schedules =
+                kernels[2].schedules_for_backend(&backend, element, &kernels[1], [1024; 3]);
+            assert!(schedules.iter().all(|(_, mode)| *mode == ScalarOnly));
+        }
     }
 
     fn assemble_cuda_matrix(name: &str, architecture: &str, ptx: &str) {

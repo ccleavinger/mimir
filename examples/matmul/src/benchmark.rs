@@ -574,9 +574,14 @@ mod tests {
             }
             let mut invalid = native[0].1.clone();
             invalid.workgroup = [31, 1, 1];
+            let scalar = fixture
+                .candidates
+                .iter()
+                .find(|candidate| candidate.preference == LoweringPreference::ScalarOnly)
+                .unwrap();
             let selected = fixture
                 .device()
-                .prepare_first(&[invalid, fixture.candidates[0].clone()], &args)
+                .prepare_first(&[invalid, scalar.clone()], &args)
                 .unwrap();
             assert_eq!(selected.index, 1);
             assert_eq!(

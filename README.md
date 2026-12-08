@@ -425,8 +425,10 @@ FP32 accumulation. Portable tile lowering and the `MmaSync` witness share this
 path. Single-warp 16×16×16 WMMA is available for FP16 on SM 7.0+ and for portable
 BF16 tiles on SM 8.0+. CUDA tuning compares staged MMA and WMMA, guarded
 vectorized staging, direct accumulator stores for full output tiles, and the
-shared scalar fallback. Ordinary CUDA benchmark runs keep shared scalar first pending hardware
-performance results. On the tested Radeon 760M, the
+shared scalar fallback. Ordinary CUDA portable runs try native candidates first.
+On Ampere they start with vectorized MMA and prefer direct output for full tiles.
+WMMA is also a native candidate. Shared scalar candidates remain available when
+native preparation is rejected. On the tested Radeon 760M, the
 native path supports 16-by-16-by-16 fp16 inputs with f32 accumulation; its queried
 table has no f32- or bf16-input operation, so those formats remain emulated. Its ignored
 execution test requires a usable GPU; `cargo test -p matmul --all-features`
