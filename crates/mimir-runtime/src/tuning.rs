@@ -130,8 +130,10 @@ pub unsafe fn tune(
             "tuning requires at least one sample".into(),
         ));
     }
+
     let mut reports = Vec::with_capacity(candidates.len());
     let mut prepared = Vec::with_capacity(candidates.len());
+
     for (index, candidate) in candidates.iter().enumerate() {
         let mut report = CandidateReport {
             index,
@@ -142,6 +144,7 @@ pub unsafe fn tune(
             samples: Vec::new(),
             rejection: None,
         };
+
         let launch = match device.prepare(candidate, scratch) {
             Ok(launch) => launch,
             Err(error) if is_candidate_rejection(&error) => {
@@ -152,13 +155,16 @@ pub unsafe fn tune(
             }
             Err(error) => return Err(error),
         };
+
         report.lowering = launch.lowering().cloned();
         report.declared_local_bytes = launch.declared_bytes(AddressSpace::Local);
         report.declared_shared_bytes = launch.declared_bytes(AddressSpace::Workgroup);
+
         for _ in 0..options.warmups {
             reset(index)?;
             unsafe { launch.launch(scratch) }?;
         }
+
         for _ in 0..options.samples {
             reset(index)?;
             let timing = match options.mode {
@@ -178,18 +184,22 @@ pub unsafe fn tune(
                 break;
             }
         }
+
         if report.rejection.is_none() {
             if let Err(reason) = validate(index) {
                 report.rejection = Some(TuningRejection::Validation(reason));
             }
         }
+
         prepared.push(if report.rejection.is_none() {
             Some(launch)
         } else {
             None
         });
+
         reports.push(report);
     }
+
     let winner = match selector.select(&reports, options.mode) {
         Some(index) => {
             let launch = prepared
@@ -202,6 +212,7 @@ pub unsafe fn tune(
         }
         None => None,
     };
+
     Ok(TuningResult {
         winner,
         reports,

@@ -1,14 +1,7 @@
 //! Scalar and portable tile matrix multiplication using Mimir's kernel APIs.
-mod benchmark;
-mod cli;
-mod cpu;
-mod kernels;
-mod output;
-mod reference;
-
 use clap::{CommandFactory, Parser};
+use matmul::{benchmark, cli, output};
 use std::process::ExitCode;
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn main() -> ExitCode {
     let args = cli::Args::parse();
@@ -20,6 +13,7 @@ fn main() -> ExitCode {
             .exit()
     });
     match benchmark::run(
+        args.backend,
         args.precision,
         args.algorithm,
         &shapes,

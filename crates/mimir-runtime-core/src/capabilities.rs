@@ -5,6 +5,12 @@ pub struct CudaCapabilities {
     pub driver_version: i32,
     pub emitted_ptx: [u32; 2],
 }
+
+impl CudaCapabilities {
+    pub fn supports_mma_sync(&self) -> bool {
+        self.compute_capability >= [8, 0] && self.driver_version >= 11000
+    }
+}
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum FloatControlsIndependence {
     None,
@@ -109,14 +115,18 @@ impl Default for DeviceCapabilities {
 }
 
 impl DeviceCapabilities {
-    /// Effective instruction implementations. CUDA native families remain
-    /// disabled; Vulkan KHR matrices require enabled features and a supported
-    /// operation expressible by the current frontend and emitter.
+    /// Effective instruction families. Exact shapes and launch legality are
+    /// checked during preparation.
     pub fn target_profile(&self) -> mimir_ir::flat::TargetProfile {
         use mimir_ir::flat::{CapabilityKind, TargetProfile};
         match self.backend {
             BackendCapabilities::Cuda(_) | BackendCapabilities::Vulkan(_) => {
                 let mut supported = vec![CapabilityKind::TileCopy];
+                if let BackendCapabilities::Cuda(c) = &self.backend {
+                    if self.native_matrix_implemented && c.supports_mma_sync() {
+                        supported.push(CapabilityKind::MmaSync);
+                    }
+                }
                 if let BackendCapabilities::Vulkan(c) = &self.backend {
                     if self.native_matrix_implemented
                         && c.cooperative_matrix_enabled

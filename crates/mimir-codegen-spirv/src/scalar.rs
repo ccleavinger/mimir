@@ -136,6 +136,11 @@ impl Compiler {
             Instruction::MatStore { .. } => {
                 return Err(CompileError("matrix tiles must be lowered".into()));
             }
+            Instruction::RequireCudaMma => {
+                return Err(CompileError(
+                    "explicit CUDA MMA requires the CUDA backend".into(),
+                ));
+            }
             Instruction::RequireCapability { .. } => {
                 return Err(CompileError("unpruned witness requirement".into()));
             }

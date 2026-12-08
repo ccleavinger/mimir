@@ -32,6 +32,12 @@ pub fn device(device: &Device, iterations: u32) {
         device.name(),
         device.backend_name()
     );
+    if let mimir::BackendCapabilities::Cuda(cuda) = device.capabilities().backend {
+        println!(
+            "CUDA driver {}  compute capability {}.{}",
+            cuda.driver_version, cuda.compute_capability[0], cuda.compute_capability[1]
+        );
+    }
     println!(
         "{}",
         style(format!(
@@ -187,6 +193,7 @@ pub enum ExecutionPath {
     Cpu,
     ScalarGpu,
     CooperativeGpu,
+    CudaMma,
     EmulatedGpu,
     UnknownGpu,
 }
@@ -227,6 +234,7 @@ fn results_text(rows: &[RunResult], color: bool) -> String {
             ExecutionPath::Cpu => ("CPU 1 thread", Style::new().dim()),
             ExecutionPath::EmulatedGpu => ("GPU emulated", Style::new().magenta()),
             ExecutionPath::CooperativeGpu => ("GPU matrix", Style::new().green()),
+            ExecutionPath::CudaMma => ("CUDA MMA", Style::new().green()),
             ExecutionPath::ScalarGpu => ("GPU scalar", Style::new()),
             ExecutionPath::UnknownGpu => ("GPU unknown", Style::new().dim()),
         };

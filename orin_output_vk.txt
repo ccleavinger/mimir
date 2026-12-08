@@ -1,0 +1,47 @@
+Legend:  timings / fallback / emulation / PASS
+
+MATRIX  A[1024,1024] x B[1024,1024]  f32 accumulation / output
+
+  F32  8192.00 KiB input payload (backing alignment excluded)
+    Warm-up f32/CPU
+    Warm-up f32/naive
+    Warm-up f32/shared
+    Warm-up f32/portable
+    WARN [fallback] f32/portable (vulkan)
+      EMULATION subgroup matrix operations use scalar emulation
+
+    Kernel     Execution       Median (ms)      Min (ms)     vs CPU    Max error  Check
+    ----------------------------------------------------------------------------------------
+    CPU        CPU 1 thread      3273.1043     3268.7287   baseline      7.59e-5  PASS
+    naive      GPU scalar          31.8008       31.7759    102.93x      7.59e-5  PASS
+    shared     GPU scalar          32.6756       32.5662    100.17x      7.59e-5  PASS
+    portable   GPU emulated        68.2715       68.0713     47.94x      7.59e-5  PASS
+    vs CPU = CPU median / GPU median; >1x is faster, <1x is slower (transfers excluded).
+
+  FP16  4096.00 KiB input payload (backing alignment excluded)
+    Warm-up fp16/CPU
+    Warm-up fp16/naive
+    Warm-up fp16/shared
+    Warm-up fp16/portable
+
+    Kernel     Execution       Median (ms)      Min (ms)     vs CPU    Max error  Check
+    ----------------------------------------------------------------------------------------
+    CPU        CPU 1 thread      3627.9157     3620.5504   baseline      8.13e-5  PASS
+    naive      GPU scalar          40.6526       40.6358     89.24x      8.13e-5  PASS
+    shared     GPU scalar          23.8501       23.8292    152.11x      8.13e-5  PASS
+    portable   GPU matrix          24.9642       24.9480    145.32x      1.43e-4  PASS
+    vs CPU = CPU median / GPU median; >1x is faster, <1x is slower (transfers excluded).
+
+  BF16  4096.00 KiB input payload (backing alignment excluded)
+    Warm-up bf16/CPU
+    Warm-up bf16/naive
+    Warm-up bf16/shared
+    Warm-up bf16/portable
+
+    Kernel     Execution       Median (ms)      Min (ms)     vs CPU    Max error  Check
+    ----------------------------------------------------------------------------------------
+    CPU        CPU 1 thread      3723.6894     3716.2976   baseline      3.79e-5  PASS
+    naive      GPU scalar          41.3388       41.2558     90.08x      3.79e-5  PASS
+    shared     GPU scalar          24.4766       24.4457    152.13x      3.79e-5  PASS
+    portable   GPU matrix          24.8654       24.8474    149.75x      8.23e-5  PASS
+    vs CPU = CPU median / GPU median; >1x is faster, <1x is slower (transfers excluded).

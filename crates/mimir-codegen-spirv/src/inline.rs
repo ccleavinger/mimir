@@ -308,6 +308,7 @@ impl Inliner<'_> {
                             destination: operand(*destination),
                         },
                         Instruction::Barrier => Instruction::Barrier,
+                        Instruction::RequireCudaMma => Instruction::RequireCudaMma,
                         _ => unreachable!(),
                     };
                     self.blocks[current.0 as usize].instructions.push(mapped);

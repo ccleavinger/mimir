@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [features]
-default = ["ui", "backend", "vulkan"]
+default = ["ui", "backend", "vulkan", "cuda"]
 ui = []
 backend = ["dep:mimir"]
 vulkan = ["backend", "mimir/vulkan"]

@@ -315,6 +315,18 @@ impl Device {
         Self::discover_with_backends(Self::builtin_backends())
     }
 
+    /// Discover devices from one enabled built-in provider.
+    pub fn discover_backend(name: &str) -> ExecutionResult<Vec<Self>> {
+        let provider = Self::builtin_backends()
+            .iter()
+            .find(|provider| provider.name() == name)
+            .ok_or_else(|| {
+                ExecutionError::new(format!("backend {name} is unavailable in this build"))
+                    .with_kind(ExecutionErrorKind::Unsupported)
+            })?;
+        Self::discover_with_backends(&[*provider])
+    }
+
     fn builtin_backends() -> &'static [&'static dyn mimir_runtime_core::Backend] {
         &[
             #[cfg(all(

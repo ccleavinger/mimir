@@ -189,9 +189,23 @@ impl KernelAstPass for ValidityPass {
                             "matrix load element mismatch",
                         )?;
                     }
-                    MulAdd { a, b, accumulator } => {
+                    MulAdd {
+                        a,
+                        b,
+                        accumulator,
+                        cuda_witness,
+                    } => {
                         let ta = self.lookup(*a, span)?.0;
                         let tb = self.lookup(*b, span)?.0;
+                        if let Some(witness) = cuda_witness {
+                            require(
+                                self.lookup(*witness, span)?.0
+                                    == Ty::Capability(mimir_ir::flat::CapabilityKind::MmaSync)
+                                    && ta == Ty::RegTile(PrimitiveTy::Float16, MatrixA),
+                                span,
+                                "explicit CUDA MMA requires the MmaSync witness and FP16 operands",
+                            )?;
+                        }
                         require(
                             matches!((ta,tb),(Ty::RegTile(a,MatrixA),Ty::RegTile(b,MatrixB)) if a==b),
                             span,

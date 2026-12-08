@@ -1,0 +1,16 @@
+[package]
+name = "mimir-tuning-demo"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "Developer-controlled Mimir tile tuning"
+
+[features]
+default = ["cuda", "vulkan"]
+cuda = ["matmul/cuda"]
+vulkan = ["matmul/vulkan"]
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+matmul = { path = "../matmul", default-features = false }
+mimir = { path = "../../crates/mimir", default-features = false }

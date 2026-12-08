@@ -626,6 +626,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mimir-tuning-demo"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "matmul",
+ "mimir",
+]
+
+[[package]]
 name = "mimir-vulkan-runtime"
 version = "0.1.0"
 dependencies = [

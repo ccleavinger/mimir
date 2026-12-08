@@ -179,7 +179,19 @@ impl RoutineBuilder {
                                     shape: [self.expr(&shape[0])?.0, self.expr(&shape[1])?.0],
                                     view: self.locals[view].0,
                                 },
-                                RegTileExpr::MulAdd { a, b, accumulator } => {
+                                RegTileExpr::MulAdd {
+                                    a,
+                                    b,
+                                    accumulator,
+                                    cuda_witness,
+                                } => {
+                                    if let Some(witness) = cuda_witness {
+                                        self.emit(ir::Instruction::RequireCapability {
+                                            capability: ir::CapabilityKind::MmaSync,
+                                            witness: self.locals[witness].0,
+                                        });
+                                        self.emit(ir::Instruction::RequireCudaMma);
+                                    }
                                     ir::ValueOp::MatMulAdd {
                                         a: self.locals[a].0,
                                         b: self.locals[b].0,

@@ -6,7 +6,7 @@ license.workspace = true
 description.workspace = true
 
 [features]
-default = ["vulkan"]
+default = ["vulkan", "cuda"]
 vulkan = ["mimir/vulkan"]
 cuda = ["mimir/cuda"]
 

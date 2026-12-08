@@ -34,12 +34,15 @@ impl KernelHandle {
             hash,
         })
     }
+
     pub fn ir(&self) -> &ValidatedModule {
         &self.module
     }
+
     pub fn index(&self) -> usize {
         self.index
     }
+
     pub fn semantic_hash(&self) -> KernelHash {
         self.hash
     }
@@ -54,13 +57,16 @@ impl DeviceId {
     pub fn new() -> Self {
         Self(Arc::new(diagnostics::Diagnostics::default()))
     }
+
     pub fn set_fallback_reporting(&self, policy: FallbackPolicy, handler: Option<FallbackHandler>) {
         self.0.configure(policy, handler);
     }
+
     #[doc(hidden)]
     pub fn needs_fallback_report(&self, variant: &mimir_ir::flat::VariantKey) -> bool {
         self.0.needs_report(variant)
     }
+
     pub fn report_fallback(&self, diagnostic: FallbackDiagnostic) {
         self.0.report(diagnostic);
     }
@@ -88,6 +94,7 @@ pub struct PciAddress {
     pub device: u32,
     pub function: u32,
 }
+
 impl PciAddress {
     pub fn is_valid(self) -> bool {
         self.bus <= 255 && self.device <= 31 && self.function <= 7
@@ -125,14 +132,19 @@ pub trait Backend: Send + Sync {
 /// Implementations synchronize host access to their queues and allocations.
 pub trait DeviceBackend: Any + Send + Sync {
     fn as_any(&self) -> &dyn Any;
+
     fn id(&self) -> DeviceId;
+
     fn name(&self) -> &str;
+
     fn backend_name(&self) -> &'static str;
+
     /// Preference over alternative backends for the same hardware. Larger wins;
     /// equal priorities retain the first discovered implementation.
     fn priority(&self) -> usize {
         0
     }
+
     /// Discovery hints. Unavailable identifiers remain `None`; context tokens
     /// and backend enumeration ordinals are not physical identities.
     fn hardware_info(&self) -> HardwareInfo {
@@ -182,6 +194,7 @@ pub trait DeviceBackend: Any + Send + Sync {
         element: ScalarType,
         values: &[u32],
     ) -> ExecutionResult<Arc<dyn BufferBackend>>;
+
     /// Dense byte input, independent of legacy compatibility slots. Padding is
     /// internal; callers supply exactly the logical byte length.
     fn buffer_bytes(
@@ -195,9 +208,12 @@ pub trait DeviceBackend: Any + Send + Sync {
                 "dense buffer byte length does not match element count".into(),
             ));
         }
+
         let values = decode_buffer(element, count, bytes)?;
+
         self.buffer(element, &values)
     }
+
     fn read_bytes(&self, buffer: &dyn BufferBackend) -> ExecutionResult<Vec<u8>> {
         let values = self.read(buffer)?;
         if values.len() != buffer.len() {
@@ -214,9 +230,11 @@ pub trait DeviceBackend: Any + Send + Sync {
         );
         Ok(bytes)
     }
+
     /// Reject buffers from another context or implementation. Readback must be
     /// synchronized with submissions and return exactly `buffer.len()` slots.
     fn read(&self, buffer: &dyn BufferBackend) -> ExecutionResult<Vec<u32>>;
+
     /// Compile the module from `Launch::execution_kernel()` with its matching
     /// specialization, and use `Launch::variant_key` for cache identity. The
     /// source handle from `Launch::kernel()` is retained for diagnostics.
@@ -236,9 +254,13 @@ pub trait DeviceBackend: Any + Send + Sync {
 /// before accessing native handles; a matching context token alone is not enough.
 pub trait BufferBackend: Any + Send + Sync {
     fn as_any(&self) -> &dyn Any;
+
     fn device(&self) -> Arc<dyn DeviceBackend>;
+
     fn element_type(&self) -> ScalarType;
+
     fn len(&self) -> usize;
+
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -291,6 +313,8 @@ pub enum LoweringPreference {
     RequireNativeMatrix,
     ScalarOnly,
     RequireDistributedMatrix,
+    /// Require native matrices and CUDA's guarded vectorized staging.
+    RequireNativeMatrixVectorized,
 }
 
 /// Structurally checked launch with borrowed arguments and a reusable prepared kernel.

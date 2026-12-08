@@ -1,0 +1,47 @@
+MATRIX  A[1024,1024] x B[1024,1024]  f32 accumulation / output
+
+  F32  8192.00 KiB input payload (backing alignment excluded)
+    Warm-up f32/CPU
+    Warm-up f32/naive
+    Warm-up f32/shared
+    Warm-up f32/portable
+
+    Kernel     Execution       Median (ms)      Min (ms)     vs CPU    Max error  Check
+    ----------------------------------------------------------------------------------------
+    CPU        CPU 1 thread      3566.9114     3565.1929   baseline      7.59e-5  PASS
+    naive      GPU scalar         110.7876      110.5396     32.20x      7.59e-5  PASS
+    shared     GPU scalar          25.3377       25.0643    140.77x      7.59e-5  PASS
+    portable   GPU scalar          23.6827       23.4729    150.61x      7.59e-5  PASS
+    vs CPU = CPU median / GPU median; >1x is faster, <1x is slower (transfers excluded).
+
+  FP16  4096.00 KiB input payload (backing alignment excluded)
+    Warm-up fp16/CPU
+    Warm-up fp16/naive
+    Warm-up fp16/shared
+    Warm-up fp16/portable
+
+    Kernel     Execution       Median (ms)      Min (ms)     vs CPU    Max error  Check
+    ----------------------------------------------------------------------------------------
+    CPU        CPU 1 thread      3546.6248     3543.2450   baseline      8.13e-5  PASS
+    naive      GPU scalar          44.1650       43.8530     80.30x      8.13e-5  PASS
+    shared     GPU scalar          23.7878       23.7298    149.09x      8.13e-5  PASS
+    portable   GPU scalar          23.8765       23.8062    148.54x      8.13e-5  PASS
+    vs CPU = CPU median / GPU median; >1x is faster, <1x is slower (transfers excluded).
+
+  BF16  4096.00 KiB input payload (backing alignment excluded)
+    Warm-up bf16/CPU
+    Warm-up bf16/naive
+    WARN [fallback] bf16/naive (cuda)
+      EMULATION bf16 conversions use software emulation
+    Warm-up bf16/shared
+    WARN [fallback] bf16/shared (cuda)
+      EMULATION bf16 conversions use software emulation
+    Warm-up bf16/portable
+
+    Kernel     Execution       Median (ms)      Min (ms)     vs CPU    Max error  Check
+    ----------------------------------------------------------------------------------------
+    CPU        CPU 1 thread      3546.4344     3542.7675   baseline      3.79e-5  PASS
+    naive      GPU emulated        46.5409       46.2400     76.20x      3.79e-5  PASS
+    shared     GPU emulated        25.9524       25.9359    136.65x      3.79e-5  PASS
+    portable   GPU emulated        26.0504       26.0105    136.14x      3.79e-5  PASS
+    vs CPU = CPU median / GPU median; >1x is faster, <1x is slower (transfers excluded).

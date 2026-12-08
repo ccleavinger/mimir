@@ -41,6 +41,28 @@ pub fn matrix_argument_shapes(
     if argument_ids.is_empty() {
         return Ok(BTreeMap::new());
     }
+    let mut shapes = matrix_shapes(routine, constants)?;
+    shapes.retain(|id, _| argument_ids.contains(id));
+    Ok(shapes)
+}
+
+/// Resolve all specialized register tile shapes, including cyclic SSA joins.
+pub fn matrix_shapes(
+    routine: &Routine,
+    constants: &BTreeMap<ConstantId, u32>,
+) -> Result<BTreeMap<ValueId, [u32; 2]>, ValidationError> {
+    let ids: std::collections::BTreeSet<_> = routine
+        .header
+        .variables
+        .iter()
+        .filter_map(|v| match v {
+            Variable::Value {
+                id,
+                ty: Type::RegTile { .. },
+            } => Some(*id),
+            _ => None,
+        })
+        .collect();
     let mut seeds = BTreeMap::new();
     let mut links: BTreeMap<ValueId, Vec<ValueId>> = BTreeMap::new();
     let mut link = |id, source| {
@@ -58,7 +80,7 @@ pub fn matrix_argument_shapes(
                     ValueOp::MatFill { shape, .. } | ValueOp::MatLoad { shape, .. } => {
                         seeds.insert(*result, evaluator.shape(*shape)?);
                     }
-                    ValueOp::Copy(source) if is_tile(*result) => link(*result, *source),
+                    ValueOp::Copy(source) if ids.contains(result) => link(*result, *source),
                     ValueOp::MatMulAdd { accumulator, .. } => link(*result, *accumulator),
                     _ => {}
                 }
@@ -66,7 +88,7 @@ pub fn matrix_argument_shapes(
         }
         for edge in block.terminator.edges() {
             for (&id, &source) in blocks[&edge.target].arguments.iter().zip(&edge.arguments) {
-                if is_tile(id) {
+                if ids.contains(&id) {
                     link(id, source);
                 }
             }
@@ -85,17 +107,10 @@ pub fn matrix_argument_shapes(
             pending.extend(links.get(&id).into_iter().flatten().copied());
         }
     }
-    argument_ids
-        .into_iter()
-        .map(|id| {
-            Ok((
-                id,
-                *shapes
-                    .get(&id)
-                    .ok_or_else(|| err("matrix argument shape has no definition"))?,
-            ))
-        })
-        .collect()
+    if shapes.len() != ids.len() {
+        return Err(err("matrix argument shape has no definition"));
+    }
+    Ok(shapes)
 }
 #[derive(Clone, Copy)]
 struct Tile {

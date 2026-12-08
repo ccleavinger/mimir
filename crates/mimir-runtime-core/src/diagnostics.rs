@@ -48,6 +48,7 @@ pub enum MatrixLowering {
     Scalar,
     Cooperative,
     DistributedScalar,
+    CudaMma,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelLoweringPlan {
@@ -55,6 +56,8 @@ pub struct KernelLoweringPlan {
     pub matrix: MatrixLowering,
     /// Required scope size for a cooperative or distributed matrix lowering.
     pub matrix_subgroup_size: Option<u32>,
+    pub compiled_shared_bytes: Option<u64>,
+    pub registers_per_thread: Option<u32>,
     pub scalar_arithmetic: &'static str,
     pub storage: &'static str,
     pub physical_launches: u32,
@@ -205,6 +208,8 @@ pub fn baseline_lowering_plan(
         },
         backend,
         matrix_subgroup_size: None,
+        compiled_shared_bytes: None,
+        registers_per_thread: None,
         scalar_arithmetic: "f32-with-format-rounding",
         storage: if packed { "packed-u32" } else { "native-width" },
         physical_launches: 1,
@@ -411,6 +416,8 @@ pub fn low_precision_lowering_plan(
         },
         backend,
         matrix_subgroup_size: None,
+        compiled_shared_bytes: None,
+        registers_per_thread: None,
         scalar_arithmetic: match (native_arithmetic, widened) {
             (true, true) => "mixed-native/widened",
             (true, false) => "native-low-precision/f32",

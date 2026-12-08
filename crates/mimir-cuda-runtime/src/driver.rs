@@ -21,6 +21,7 @@ pub(crate) const COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 pub(crate) const COMPUTE_CAPABILITY_MINOR: c_int = 76;
 pub(crate) const FUNCTION_MAX_THREADS: c_int = 0;
 pub(crate) const FUNCTION_SHARED_BYTES: c_int = 1;
+pub(crate) const FUNCTION_NUM_REGS: c_int = 4;
 pub(crate) const STREAM_NON_BLOCKING: c_uint = 1;
 
 pub(crate) type DeviceUuidFn = unsafe extern "system" fn(*mut [u8; 16], c_int) -> Status;

@@ -24,6 +24,18 @@ macro_rules! instructions {
 instructions!(CopyInstruction: TileCopy, CpAsync, Tma);
 instructions!(MatrixInstruction: Wmma, MmaSync, Wgmma, Tcgen05, CooperativeMatrix);
 
+impl MmaSync {
+    /// One warp computes a 16×8 tile with K=16 and FP32 accumulation.
+    pub fn mma_f16_m16n8k16(
+        &self,
+        _a: &crate::RegTile<crate::MatrixA, crate::F16>,
+        _b: &crate::RegTile<crate::MatrixB, crate::F16>,
+        _accumulator: &crate::RegTile<crate::Accumulator, f32>,
+    ) -> crate::RegTile<crate::Accumulator, f32> {
+        unimplemented!("CUDA warp MMA intrinsic")
+    }
+}
+
 pub struct CopyEngine;
 pub struct MatrixEngine;
 

@@ -52,6 +52,7 @@ impl Kernel {
         device: &mimir::Device,
         element: mimir::ir::ScalarType,
         shared: &Self,
+        workload: [u32; 3],
     ) -> Vec<(Self, mimir::LoweringPreference)> {
         use mimir::ir::ScalarType;
         use mimir::LoweringPreference::*;
@@ -98,6 +99,31 @@ impl Kernel {
             baseline.output_tile = [tile, tile];
             candidates.push((baseline, ScalarOnly));
         }
+        if let mimir::BackendCapabilities::Cuda(caps) = device.capabilities().backend {
+            if element == ScalarType::F16 && caps.supports_mma_sync() {
+                // Scalar candidates stay first until timed Orin runs establish
+                // where native schedules are faster. The tuner tries all.
+                let mut staged = self.subgroup_schedule(16, 8, 16, 32);
+                staged.name = "cuda-mma-staged";
+                candidates.push((staged, RequireNativeMatrix));
+                let mut explicit = self.subgroup_schedule(16, 8, 16, 32);
+                explicit.name = "cuda-matrix-engine";
+                explicit.hash = portable::fp16_mma_sync;
+                candidates.push((explicit, RequireNativeMatrix));
+                let [m, n, k] = workload;
+                for warps in [1, 2, 4] {
+                    let width = 8 * warps;
+                    let mut vectorized = self.subgroup_schedule(16, width, 16, 32 * warps);
+                    vectorized.name = "cuda-mma-vectorized";
+                    candidates.push((vectorized.clone(), RequireNativeMatrixVectorized));
+                    if m % 16 == 0 && n % width == 0 && k % 16 == 0 {
+                        vectorized.name = "cuda-mma-direct-output";
+                        vectorized.hash = portable::fp16_direct;
+                        candidates.push((vectorized, RequireNativeMatrixVectorized));
+                    }
+                }
+            }
+        }
         candidates
     }
 
@@ -125,7 +151,13 @@ mod tests {
     use super::*;
     use std::{path::Path, process::Command};
 
-    fn check_tool(tool: &str, args: &[&str], input: &Path, source: &[u8], output: Option<&Path>) {
+    pub(super) fn check_tool(
+        tool: &str,
+        args: &[&str],
+        input: &Path,
+        source: &[u8],
+        output: Option<&Path>,
+    ) {
         std::fs::write(input, source).unwrap();
         let result = Command::new(tool).args(args).arg(input).output();
         std::fs::remove_file(input).unwrap();
@@ -201,7 +233,15 @@ mod native_tests {
         use mimir::ir::ScalarType;
         let runtime = mimir::Runtime::new().unwrap();
         let k = runtime.kernel(portable::fp16).unwrap();
-        let spec = k.ir().specialize_kernel(k.index(), &[16, 16, 16]).unwrap();
+        let selected = k
+            .ir()
+            .specialize_for_target(
+                k.index(),
+                &[16, 16, 16],
+                &mimir::ir::TargetProfile::new([mimir::ir::CapabilityKind::CooperativeMatrix]),
+            )
+            .unwrap();
+        let spec = selected.specialize_kernel(0, &[16, 16, 16]).unwrap();
         let options = mimir_codegen_spirv::CompileOptions {
             subgroup_size: 64,
             cooperative_f16: true,
@@ -222,10 +262,12 @@ mod native_tests {
             ..Default::default()
         };
         assert!(
-            mimir_codegen_spirv::uses_native_matrices(k.ir(), &spec, [64, 1, 1], &options).unwrap()
+            mimir_codegen_spirv::uses_native_matrices(&selected, &spec, [64, 1, 1], &options)
+                .unwrap()
         );
         let words =
-            mimir_codegen_spirv::compile_with_options(k.ir(), &spec, [64, 1, 1], options).unwrap();
+            mimir_codegen_spirv::compile_with_options(&selected, &spec, [64, 1, 1], options)
+                .unwrap();
         let input = std::env::temp_dir().join(format!(
             "mimir-native-tile-matmul-{}.spv",
             std::process::id()
@@ -252,5 +294,189 @@ mod native_tests {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => panic!("{e}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod cuda_matrix_tests {
+    use super::*;
+    use mimir::ir::{CapabilityKind, TargetProfile};
+    use mimir_codegen_ptx::{compile_cuda, CudaTarget, MatrixMode};
+
+    fn target(workgroup: [u32; 3]) -> CudaTarget {
+        CudaTarget {
+            compute_capability: [8, 7],
+            driver_version: 11040,
+            workgroup,
+        }
+    }
+
+    fn compile_case(
+        hash: KernelHash,
+        constants: &[u32],
+        target: CudaTarget,
+        mode: MatrixMode,
+    ) -> Result<mimir_codegen_ptx::CudaCode, mimir_codegen_ptx::CompileError> {
+        let kernel = mimir::Runtime::new().unwrap().kernel(hash).unwrap();
+        let mut features = vec![CapabilityKind::TileCopy];
+        if target.supports_mma() && mode != MatrixMode::Scalar {
+            features.push(CapabilityKind::MmaSync);
+        }
+        let selected = kernel
+            .ir()
+            .specialize_for_target(kernel.index(), constants, &TargetProfile::new(features))
+            .unwrap();
+        let spec = selected.specialize_kernel(0, constants).unwrap();
+        compile_cuda(&selected, &spec, target, mode)
+    }
+
+    #[test]
+    fn cuda_ampere_matrix_candidates_emit_register_mma_and_optionally_assemble() {
+        for (name, hash, columns, threads, mode) in [
+            ("portable", portable::fp16, 8, 32, MatrixMode::Auto),
+            (
+                "explicit",
+                portable::fp16_mma_sync,
+                8,
+                32,
+                MatrixMode::Native,
+            ),
+            ("vectorized", portable::fp16, 16, 64, MatrixMode::Vectorized),
+            (
+                "direct",
+                portable::fp16_direct,
+                32,
+                128,
+                MatrixMode::Vectorized,
+            ),
+        ] {
+            let code =
+                compile_case(hash, &[16, columns, 16], target([threads, 1, 1]), mode).unwrap();
+            assert!(code.native_matrix);
+            assert!(code.ptx.starts_with(".version 7.0\n.target sm_80"));
+            assert!(code
+                .ptx
+                .contains("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32"));
+            assert!(code
+                .ptx
+                .contains("ldmatrix.sync.aligned.m8n8.x4.shared.b16"));
+            assert!(code
+                .ptx
+                .contains("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16"));
+            assert_eq!(
+                code.ptx.contains("ld.global.v4.b32"),
+                mode == MatrixMode::Vectorized
+            );
+            assert!(code.ptx.contains("st.global.f32"));
+            if name == "direct" {
+                assert!(!code.ptx.contains("st.shared.f32"));
+            }
+            let prefix =
+                std::env::temp_dir().join(format!("mimir-sm87-{}-{name}", std::process::id()));
+            let cubin = prefix.with_extension("cubin");
+            super::tests::check_tool(
+                "ptxas",
+                &[
+                    "--gpu-name",
+                    "sm_87",
+                    "--output-file",
+                    cubin.to_str().unwrap(),
+                ],
+                &prefix.with_extension("ptx"),
+                code.ptx.as_bytes(),
+                None,
+            );
+            if cubin.exists() {
+                let result = std::process::Command::new("cuobjdump")
+                    .arg("--dump-sass")
+                    .arg(&cubin)
+                    .output();
+                std::fs::remove_file(cubin).unwrap();
+                match result {
+                    Ok(result) => {
+                        assert!(
+                            result.status.success(),
+                            "{}",
+                            String::from_utf8_lossy(&result.stderr)
+                        );
+                        assert!(String::from_utf8_lossy(&result.stdout).contains("HMMA"));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        }
+    }
+
+    #[mimir::mimir_global]
+    fn unaligned_or_divergent<const OFFSET: usize, const DIVERGENT: usize>(out: &mut [f32]) {
+        #[shared]
+        let mut a_stage = [0.0f32 as F16; 16 * 24];
+        #[shared]
+        let mut b_stage = [0.0f32 as F16; 16 * 8];
+        let av = MemTile::from_slice_mut(a_stage, 16, 24, Layout::RowMajor);
+        let at = av.slice(0, OFFSET, 16, 16);
+        let bt = MemTile::from_slice_mut(b_stage, 16, 8, Layout::RowMajor);
+        let cv = MemTile::from_slice_mut(out, 16, 8, Layout::RowMajor);
+        if DIVERGENT != 0 {
+            if thread_idx.x != 0 {
+                return;
+            }
+        }
+        let ar = RegTile::load_a(at, 16, 16);
+        let br = RegTile::load_b(bt, 16, 8);
+        let acc = RegTile::fill(16, 8, 0.0);
+        let result = matmul_add(ar, br, acc);
+        result.store(cv);
+    }
+
+    #[test]
+    fn native_cuda_preparation_rejects_bad_targets_shapes_alignment_and_control() {
+        let sm75 = CudaTarget {
+            compute_capability: [7, 5],
+            ..target([32, 1, 1])
+        };
+        let fallback = compile_case(
+            portable::fp16_mma_sync,
+            &[16, 8, 16],
+            sm75,
+            MatrixMode::Auto,
+        )
+        .unwrap();
+        assert!(!fallback.native_matrix);
+        assert!(fallback.ptx.starts_with(".version 6.0\n.target sm_50"));
+        assert!(compile_case(portable::fp16, &[16, 8, 16], sm75, MatrixMode::Native).is_err());
+        assert!(compile_case(
+            portable::fp16,
+            &[16, 8, 16],
+            target([31, 1, 1]),
+            MatrixMode::Native
+        )
+        .is_err());
+        assert!(compile_case(
+            portable::fp16_mma_sync,
+            &[8, 8, 16],
+            target([32, 1, 1]),
+            MatrixMode::Auto
+        )
+        .is_err());
+        assert!(compile_case(
+            unaligned_or_divergent,
+            &[1, 0],
+            target([32, 1, 1]),
+            MatrixMode::Native
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("aligned"));
+        assert!(compile_case(
+            unaligned_or_divergent,
+            &[0, 1],
+            target([32, 1, 1]),
+            MatrixMode::Native
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("convergent"));
     }
 }

@@ -24,16 +24,19 @@ functions and are supported in loop headers. Unreachable structural blocks emit
 
 ## Output and ABI
 
-- Output is deterministic PTX 6.0 targeting `sm_50`, with 64-bit addresses and
-  the fixed visible entry name `mimir_kernel` (`ENTRY_NAME`). Each compilation
-  produces one kernel and its reachable specialized device functions.
+- Scalar `compile` emits deterministic PTX 6.0 targeting `sm_50`. Target-aware
+  `compile_cuda` can emit PTX 7.0 targeting `sm_80` for warp MMA when the device,
+  driver, and specialized launch satisfy the native plan. The ABI uses 64-bit
+  addresses and the visible entry name `mimir_kernel` (`ENTRY_NAME`).
 - Kernel arguments follow `Header::parameters` order. Buffers are 64-bit generic
   device pointers, without slice lengths. Scalars occupy 32 bits; bool parameters
   accept zero/nonzero, and bool returns/stores use 0/1.
-- All buffer elements, including bool, occupy four bytes. Local storage is private
+- FP16 and BF16 buffer elements occupy two bytes. Other scalars, including bool,
+  occupy four bytes. Local storage is private
   to a thread; shared storage is owned by the kernel's block. Storage is uninitialized.
   Storage pointers are converted to/from generic addresses when passed to functions.
-- Workgroup size comes from `%ntid`, so code is reusable across launch block sizes.
+- Scalar workgroup size comes from `%ntid`, so scalar code is reusable across
+  launch block sizes. Native MMA specializes for the supplied launch geometry.
   Global IDs are `block_id * block_size + thread_id` on each axis.
 - `bar.sync 0` supplies block synchronization and shared-memory visibility.
   Callers must ensure barriers are encountered uniformly, as with the IR itself.

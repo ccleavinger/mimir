@@ -3,6 +3,7 @@ use super::*;
 impl Emitter<'_> {
     pub(super) fn instruction(&mut self, instruction: &Instruction, block: BlockId, index: usize) {
         match instruction {
+            Instruction::RequireCudaMma => unreachable!("explicit MMA was checked before emission"),
             Instruction::MatStore { .. } => unreachable!("matrix tiles must be lowered"),
             Instruction::RequireCapability { .. } => unreachable!("unpruned witness requirement"),
             Instruction::TileStore { .. } | Instruction::TileCopy { .. } => {

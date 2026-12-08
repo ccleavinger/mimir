@@ -128,6 +128,8 @@ struct CompiledKernel {
     function: Handle,
     max_threads: u32,
     shared_bytes: u32,
+    registers_per_thread: Option<u32>,
+    native_matrix: bool,
 }
 // Module/function handles are accessed only while the device mutex is held.
 unsafe impl Send for CompiledKernel {}
@@ -183,7 +185,7 @@ impl Drop for Allocation {
         });
     }
 }
-/// A CUDA device allocation using Mimir's four-byte element representation.
+/// A CUDA allocation using Mimir's dense scalar storage representation.
 pub struct CudaBuffer {
     // Free the allocation before releasing the owning device's final reference.
     allocation: Allocation,
@@ -272,11 +274,15 @@ fn discover_with(driver: Arc<Driver>) -> ExecutionResult<Vec<Arc<dyn DeviceBacke
                     mimir_runtime_core::CudaCapabilities {
                         compute_capability: [major, minor],
                         driver_version: version,
-                        emitted_ptx: [6, 0],
+                        emitted_ptx: if major >= 8 && version >= 11000 {
+                            [7, 0]
+                        } else {
+                            [6, 0]
+                        },
                     },
                 ),
                 software_low_precision: true,
-                native_matrix_implemented: false,
+                native_matrix_implemented: major >= 8 && version >= 11000,
                 native_async_tiles_implemented: false,
             },
             limits,
@@ -376,15 +382,78 @@ impl CudaDevice {
                 err(e.to_string())
                     .with_kind(mimir_runtime_core::ExecutionErrorKind::ResourceExhausted)
             })?;
-        if matches!(
-            launch.preference(),
-            mimir_runtime_core::LoweringPreference::RequireNativeMatrix
-                | mimir_runtime_core::LoweringPreference::RequireDistributedMatrix
-        ) {
+        if launch.preference() == mimir_runtime_core::LoweringPreference::RequireDistributedMatrix {
             return Err(err("the requested matrix lowering is unavailable on CUDA")
                 .with_kind(mimir_runtime_core::ExecutionErrorKind::Unsupported));
         }
         Ok(threads)
+    }
+
+    fn cuda_target(&self, launch: &Launch<'_>) -> mimir_codegen_ptx::CudaTarget {
+        let mimir_runtime_core::BackendCapabilities::Cuda(caps) = &self.capabilities.backend else {
+            unreachable!("CUDA capability snapshot")
+        };
+        mimir_codegen_ptx::CudaTarget {
+            compute_capability: caps.compute_capability,
+            driver_version: caps.driver_version,
+            workgroup: launch.workgroup(),
+        }
+    }
+
+    fn matrix_mode(launch: &Launch<'_>) -> mimir_codegen_ptx::MatrixMode {
+        use mimir_codegen_ptx::MatrixMode;
+        use mimir_runtime_core::LoweringPreference::*;
+        match launch.preference() {
+            Auto => MatrixMode::Auto,
+            ScalarOnly | RequireDistributedMatrix => MatrixMode::Scalar,
+            RequireNativeMatrix => MatrixMode::Native,
+            RequireNativeMatrixVectorized => MatrixMode::Vectorized,
+        }
+    }
+
+    fn variant_key(&self, launch: &Launch<'_>) -> mimir_ir::flat::VariantKey {
+        let mut options = concat!("mimir.ptx.v3:scalar6:mma7:abi2:", env!("CARGO_PKG_VERSION"))
+            .as_bytes()
+            .to_vec();
+        // Scalar-only kernels keep their existing geometry-independent cache.
+        if Self::matrix_mode(launch) != mimir_codegen_ptx::MatrixMode::Scalar
+            && launch
+                .execution_kernel()
+                .ir()
+                .uses_reg_tiles(launch.execution_kernel().index())
+        {
+            for dim in launch.workgroup() {
+                options.extend(dim.to_le_bytes());
+            }
+        }
+        launch.variant_key(self.target.as_bytes(), &options)
+    }
+
+    fn lowering_plan(
+        &self,
+        launch: &Launch<'_>,
+        native: bool,
+    ) -> mimir_runtime_core::KernelLoweringPlan {
+        use mimir_runtime_core::{FallbackReason, MatrixLowering};
+        let mut plan = mimir_runtime_core::baseline_lowering_plan(launch, "cuda", false);
+        if native {
+            plan.matrix = MatrixLowering::CudaMma;
+            plan.matrix_subgroup_size = Some(32);
+            plan.reasons
+                .retain(|reason| *reason != FallbackReason::MatrixEmulation);
+        }
+        plan
+    }
+
+    fn compiled_plan(
+        &self,
+        launch: &Launch<'_>,
+        kernel: &CompiledKernel,
+    ) -> mimir_runtime_core::KernelLoweringPlan {
+        let mut plan = self.lowering_plan(launch, kernel.native_matrix);
+        plan.compiled_shared_bytes = Some(u64::from(kernel.shared_bytes));
+        plan.registers_per_thread = kernel.registers_per_thread;
+        plan
     }
 
     fn prepare_kernel(
@@ -393,10 +462,7 @@ impl CudaDevice {
         launch: &Launch<'_>,
         threads: u64,
     ) -> ExecutionResult<mimir_ir::flat::VariantKey> {
-        let key = launch.variant_key(
-            self.target.as_bytes(),
-            concat!("mimir.ptx.v2:ptx6.0:sm50:abi2:", env!("CARGO_PKG_VERSION")).as_bytes(),
-        );
+        let key = self.variant_key(launch);
         if let std::collections::hash_map::Entry::Vacant(entry) = state.kernels.entry(key) {
             entry.insert(self.compile(launch)?);
         }
@@ -409,13 +475,27 @@ impl CudaDevice {
     }
 
     fn compile(&self, launch: &Launch<'_>) -> ExecutionResult<CompiledKernel> {
-        let ptx = mimir_codegen_ptx::compile(launch.execution_kernel().ir(), launch.specialized())
-            .map_err(|e| {
-                ExecutionError::new(e.to_string())
-                    .with_kind(mimir_runtime_core::ExecutionErrorKind::Compiler)
-                    .with_source(e)
-            })?;
-        let ptx = CString::new(ptx).map_err(|e| err(e.to_string()))?;
+        let mode = Self::matrix_mode(launch);
+        let code = mimir_codegen_ptx::compile_cuda(
+            launch.execution_kernel().ir(),
+            launch.specialized(),
+            self.cuda_target(launch),
+            mode,
+        )
+        .map_err(|e| {
+            let kind = if matches!(
+                mode,
+                mimir_codegen_ptx::MatrixMode::Native | mimir_codegen_ptx::MatrixMode::Vectorized
+            ) {
+                mimir_runtime_core::ExecutionErrorKind::Unsupported
+            } else {
+                mimir_runtime_core::ExecutionErrorKind::Compiler
+            };
+            ExecutionError::new(e.to_string())
+                .with_kind(kind)
+                .with_source(e)
+        })?;
+        let ptx = CString::new(code.ptx).map_err(|e| err(e.to_string()))?;
         let driver = &self.context.driver;
         let mut module = ptr::null_mut();
         let mut log = [0u8; 8192];
@@ -451,6 +531,8 @@ impl CudaDevice {
             function: ptr::null_mut(),
             max_threads: 0,
             shared_bytes: 0,
+            registers_per_thread: None,
+            native_matrix: code.native_matrix,
         };
         let entry = CString::new(mimir_codegen_ptx::ENTRY_NAME).unwrap();
         driver.check(
@@ -475,6 +557,13 @@ impl CudaDevice {
             u32::try_from(threads).map_err(|_| err("negative function thread limit"))?;
         compiled.shared_bytes =
             u32::try_from(shared).map_err(|_| err("negative function shared-memory size"))?;
+        let mut registers = 0;
+        if unsafe {
+            (driver.function_attribute)(&mut registers, FUNCTION_NUM_REGS, compiled.function)
+        } == 0
+        {
+            compiled.registers_per_thread = u32::try_from(registers).ok();
+        }
         Ok(compiled)
     }
 }
@@ -577,9 +666,15 @@ impl DeviceBackend for CudaDevice {
     }
 
     fn inspect(&self, launch: &Launch<'_>) -> Option<mimir_runtime_core::KernelLoweringPlan> {
-        Some(mimir_runtime_core::baseline_lowering_plan(
-            launch, "cuda", false,
-        ))
+        let mode = Self::matrix_mode(launch);
+        let native = mode != mimir_codegen_ptx::MatrixMode::Scalar
+            && mimir_codegen_ptx::can_use_cuda_mma(
+                launch.execution_kernel().ir(),
+                launch.specialized(),
+                self.cuda_target(launch),
+                mode == mimir_codegen_ptx::MatrixMode::Vectorized,
+            );
+        Some(self.lowering_plan(launch, native))
     }
 
     fn prepare(
@@ -592,9 +687,10 @@ impl DeviceBackend for CudaDevice {
             .state
             .lock()
             .map_err(|_| err("device mutex poisoned"))?;
-        self.context
-            .with_current(|| self.prepare_kernel(&mut state, launch, threads).map(|_| ()))?;
-        Ok(self.inspect(launch))
+        let key = self
+            .context
+            .with_current(|| self.prepare_kernel(&mut state, launch, threads))?;
+        Ok(Some(self.compiled_plan(launch, &state.kernels[&key])))
     }
 
     unsafe fn launch(&self, launch: &Launch<'_>) -> ExecutionResult<()> {
@@ -723,22 +819,19 @@ impl CudaDevice {
                 .transpose()
                 .map(Option::flatten)
         });
+        let key = self.variant_key(launch);
+        let plan = result
+            .is_ok()
+            .then(|| self.compiled_plan(launch, &state.kernels[&key]));
         drop(state);
-        if result.is_ok() {
-            let key = launch.variant_key(
-                self.target.as_bytes(),
-                concat!("mimir.ptx.v2:ptx6.0:sm50:abi2:", env!("CARGO_PKG_VERSION")).as_bytes(),
-            );
-            if !self.id.needs_fallback_report(&key) {
-                return result;
-            }
+        if let Some(plan) = plan.filter(|_| self.id.needs_fallback_report(&key)) {
             self.id
                 .report_fallback(mimir_runtime_core::FallbackDiagnostic {
                     kernel: launch.kernel().semantic_hash(),
                     variant: key,
                     backend: "cuda",
                     device: self.name.clone(),
-                    reasons: self.inspect(launch).unwrap().reasons,
+                    reasons: plan.reasons,
                 });
         }
         result

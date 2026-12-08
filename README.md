@@ -325,8 +325,10 @@ cargo run -p matmul --release -- --precision bf16
 cargo run -p matmul --release --no-default-features --features cuda
 ```
 
-The matmul example defaults to Vulkan. Its `cuda` and `vulkan` features select
-backends; use `--no-default-features --features cuda` to avoid Vulkan initialization.
+The matmul, MNIST, demo, and tuning examples enable CUDA and Vulkan by default.
+Use `--backend cuda` or `--backend vulkan` in matmul and the tuning demo to
+discover only that provider. A CUDA-only build uses
+`--no-default-features --features cuda`.
 `--precision f32|fp16|f16|bf16|all` selects input formats and
 `--kernel naive|shared|portable|all` selects the algorithm (both options default to `all`).
 The scalar baselines are written in `examples/matmul/src/kernels/f32.rs`,
@@ -417,13 +419,32 @@ conversion may use RTZ. Unsupported paths keep the dense software fallback and
 report only the emulation actually used by that kernel.
 
 The example reports matrix, scalar, and storage lowering through kernel
-inspection. Vulkan native matrix eligibility uses queried operation properties;
-CUDA currently uses scalar matrix fallback. On the tested Radeon 760M, the
+inspection. Vulkan native matrix eligibility uses queried operation properties.
+CUDA on SM 8.0+ with a CUDA 11+ driver can use FP16 warp MMA with FP32 accumulation.
+Portable tile lowering and the `MmaSync` witness share this path. CUDA tuning
+compares the staged one-warp kernel, guarded vectorized staging with one to
+four warps, direct accumulator stores for aligned workloads, and shared scalar
+fallback. Ordinary CUDA benchmark runs keep shared scalar first pending hardware
+performance results. On the tested Radeon 760M, the
 native path supports 16-by-16-by-16 fp16 inputs with f32 accumulation; its queried
 table has no f32- or bf16-input operation, so those formats remain emulated. Its ignored
 execution test requires a usable GPU; `cargo test -p matmul --all-features`
 also compiles every written kernel for PTX and SPIR-V and invokes `ptxas` and
 `spirv-val --target-env vulkan1.1` when those tools are installed.
+
+To test both CUDA MMA entry points and the forced fallback on Orin, then compare
+warm host and device timings for the 1024³ candidates:
+
+```sh
+cargo test -p matmul --no-default-features --features cuda -- --ignored cuda_tensor_core_candidates_match_reference_and_fall_back_on_rejection
+cargo run -p matmul --release -- --backend cuda --precision fp16 --kernel portable --tune=device --details
+cargo run -p mimir-tuning-demo --release -- --backend cuda --shape 1024 1024 1024
+```
+
+The standalone tuning demo compares fastest-median selection with a custom
+policy that prefers less shared memory within 5% of the fastest candidate.
+It reuses each winner on fresh output and verifies the result. Use
+`--clock host` for explicit host timings when device timestamps are unavailable.
 
 The `measure` example records current hash verification/registration and
 compilation costs: `cargo run -p mimir --example measure --release`. Run with

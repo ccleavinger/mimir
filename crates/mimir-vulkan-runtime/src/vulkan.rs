@@ -360,6 +360,12 @@ impl VulkanDevice {
         launch: &Launch<'_>,
     ) -> ExecutionResult<VariantKey> {
         launch.validate_device(self)?;
+        if launch.preference() == LoweringPreference::RequireNativeMatrixVectorized {
+            return Err(
+                err("CUDA vectorized matrix staging is unavailable on Vulkan")
+                    .with_kind(ExecutionErrorKind::Unsupported),
+            );
+        }
         let handle = launch.execution_kernel();
         let grid = launch.grid();
         let workgroup = launch.workgroup();

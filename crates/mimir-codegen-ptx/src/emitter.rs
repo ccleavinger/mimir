@@ -5,6 +5,8 @@ use std::{collections::BTreeMap, fmt::Write};
 mod instruction;
 #[path = "math.rs"]
 mod math;
+#[path = "matrix_emitter.rs"]
+mod matrix_emitter;
 
 pub(super) struct Emitter<'a> {
     declarations: String,
@@ -15,6 +17,7 @@ pub(super) struct Emitter<'a> {
     spec: &'a SpecializedRoutine,
     functions: &'a BTreeMap<FunctionInstance, String>,
     temporary: usize,
+    pub(super) matrix: Option<&'a crate::matrix::Plan>,
 }
 
 fn suffix(t: ScalarType) -> &'static str {
@@ -70,6 +73,7 @@ impl<'a> Emitter<'a> {
             spec,
             functions,
             temporary: 0,
+            matrix: None,
         }
     }
 
@@ -134,13 +138,29 @@ impl<'a> Emitter<'a> {
         let mut staged = Vec::new();
 
         for (dest, source) in target.arguments.iter().zip(&edge.arguments) {
+            if let Type::RegTile { role, .. } = self.types[dest] {
+                let Operand::Value(source) = source else {
+                    unreachable!("validated tile")
+                };
+                let (ty, slots) = Self::fragment_type(role);
+                for slot in 0..slots {
+                    let temp = self.temp(ty);
+                    self.emit(
+                        &format!("mov.{ty}"),
+                        &temp,
+                        &[&Self::fragment_register(*source, slot)],
+                    );
+                    staged.push((Self::fragment_register(*dest, slot), temp, ty));
+                }
+                continue;
+            }
             let ty = register_type(self.types[dest]);
             let temp = self.temp(ty);
             self.copy(&temp, *source);
-            staged.push((*dest, temp, ty));
+            staged.push((format!("%v{}", dest.0), temp, ty));
         }
         for (dest, temp, ty) in staged {
-            self.emit(&format!("mov.{ty}"), &format!("%v{}", dest.0), &[&temp]);
+            self.emit(&format!("mov.{ty}"), &dest, &[&temp]);
         }
 
         writeln!(self.out, "    bra block{};", edge.target.0).unwrap();
@@ -297,6 +317,18 @@ impl<'a> Emitter<'a> {
             match *variable {
                 Variable::Value { id, ty } => {
                     self.types.insert(id, ty);
+                    if matches!(ty, Type::MemTile { .. }) {
+                        continue;
+                    }
+                    if let Type::RegTile { role, .. } = ty {
+                        let (register, slots) = Self::fragment_type(role);
+                        for slot in 0..slots {
+                            let register_name = Self::fragment_register(id, slot);
+                            writeln!(self.declarations, "    .reg .{register} {register_name};")
+                                .unwrap();
+                        }
+                        continue;
+                    }
                     writeln!(
                         self.declarations,
                         "    .reg .{} %v{};",
@@ -317,9 +349,14 @@ impl<'a> Emitter<'a> {
                             access: Access::ReadWrite,
                         },
                     );
+                    let alignment = if self.matrix.is_some() && space == AddressSpace::Workgroup {
+                        16
+                    } else {
+                        4
+                    };
                     writeln!(
                         self.declarations,
-                        "    .{} .align 4 .b8 storage{}[{}];\n    .reg .u64 %s{};",
+                        "    .{} .align {alignment} .b8 storage{}[{}];\n    .reg .u64 %s{};",
                         space_name(space),
                         id.0,
                         allocation.bytes,
@@ -340,6 +377,9 @@ impl<'a> Emitter<'a> {
         for block in &body.blocks {
             writeln!(self.out, "block{}:", block.id.0).unwrap();
             for (i, instruction) in block.instructions.iter().enumerate() {
+                if self.matrix.is_some() && self.matrix_instruction(instruction) {
+                    continue;
+                }
                 self.instruction(instruction, block.id, i);
             }
             match &block.terminator {

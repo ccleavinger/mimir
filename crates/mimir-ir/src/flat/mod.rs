@@ -80,7 +80,9 @@ mod capability;
 mod collective;
 pub use capability::{CapabilityKind, TargetProfile};
 pub use collective::subgroup_matrices_are_uniform;
-pub use reg_tile::{matrix_argument_shapes, subgroup_tile_budget, SUBGROUP_TILE_ELEMENTS_PER_LANE};
+pub use reg_tile::{
+    matrix_argument_shapes, matrix_shapes, subgroup_tile_budget, SUBGROUP_TILE_ELEMENTS_PER_LANE,
+};
 mod target;
 pub use target::TargetSpecializationError;
 mod identity;

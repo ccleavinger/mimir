@@ -30,10 +30,24 @@ impl Resolver {
         let E::Call(callee, args) = &e.kind else {
             return Ok(None);
         };
-        let E::Path(path) = &callee.kind else {
-            return Ok(None);
+        let cuda_witness = match &callee.kind {
+            E::Field(receiver, method) if method == "mma_f16_m16n8k16" => {
+                let id = self.local(receiver)?;
+                if !matches!(
+                    self.types.get(&id),
+                    Some(ResolvedTy::Capability(
+                        mimir_ir::flat::CapabilityKind::MmaSync
+                    ))
+                ) {
+                    return Err(self.error(&e.span, "expected a MmaSync capability witness"));
+                }
+                Some(id)
+            }
+            _ => None,
         };
-        if path == &["matmul_add"] {
+        if cuda_witness.is_some()
+            || matches!(&callee.kind, E::Path(path) if path == &["matmul_add"])
+        {
             if args.len() != 3 {
                 return Err(self.error(&e.span, "matmul_add requires A, B and accumulator"));
             }
@@ -53,12 +67,23 @@ impl Resolver {
                     "matrix multiply requires matching A/B element types and an f32 accumulator",
                 ));
             }
+            if cuda_witness.is_some() && at != PrimitiveTy::Float16 {
+                return Err(self.error(&e.span, "explicit CUDA MMA requires FP16 operands"));
+            }
             return Ok(Some((
-                RegTileExpr::MulAdd { a, b, accumulator },
+                RegTileExpr::MulAdd {
+                    a,
+                    b,
+                    accumulator,
+                    cuda_witness,
+                },
                 PrimitiveTy::Float32,
                 Accumulator,
             )));
         }
+        let E::Path(path) = &callee.kind else {
+            return Ok(None);
+        };
         let [name, method] = path.as_slice() else {
             return Ok(None);
         };

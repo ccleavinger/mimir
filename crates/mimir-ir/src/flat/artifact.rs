@@ -2,7 +2,7 @@
 use super::Module;
 use thiserror::Error;
 
-pub const ARTIFACT_VERSION: u32 = 7;
+pub const ARTIFACT_VERSION: u32 = 8;
 const MAGIC: &[u8; 8] = b"MIMIRIR\0";
 
 #[derive(Debug, Clone, Error)]
@@ -31,7 +31,8 @@ impl Module {
             return Err(ArtifactError::Header);
         }
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        if version != ARTIFACT_VERSION {
+        // Version 8 appends a new instruction without renumbering version 7.
+        if version != 7 && version != ARTIFACT_VERSION {
             return Err(ArtifactError::Version(version));
         }
         let (module, rest) = postcard::take_from_bytes(&bytes[12..])?;

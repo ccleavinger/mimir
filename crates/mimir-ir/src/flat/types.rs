@@ -470,6 +470,9 @@ pub enum Instruction {
         tile: Operand,
         view: Operand,
     },
+    /// The selected routine requires CUDA warp MMA. A reachable marker cannot
+    /// be lowered by scalar emulation.
+    RequireCudaMma,
 }
 
 impl Instruction {
@@ -506,7 +509,7 @@ impl Instruction {
                 value,
             } => vec![buffer, index, value],
             Self::Call { arguments, .. } => arguments.iter_mut().collect(),
-            Self::Barrier => vec![],
+            Self::Barrier | Self::RequireCudaMma => vec![],
         }
     }
 
@@ -532,7 +535,7 @@ impl Instruction {
                 value,
             } => vec![*buffer, *index, *value],
             Self::Call { arguments, .. } => arguments.clone(),
-            Self::Barrier => vec![],
+            Self::Barrier | Self::RequireCudaMma => vec![],
         }
     }
 }

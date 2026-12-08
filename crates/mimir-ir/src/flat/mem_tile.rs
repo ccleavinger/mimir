@@ -391,7 +391,7 @@ impl ValidatedModule {
         kernel_index: usize,
         constant_values: &[u32],
     ) -> Result<Option<Self>, ValidationError> {
-        self.lower_mem_tiles_impl(kernel_index, constant_values, false)
+        self.lower_mem_tiles_impl(kernel_index, constant_values, false, false)
     }
     /// Preserve view definitions consumed by native matrix operations while
     /// lowering scalar view accesses and collective synchronous copies.
@@ -400,13 +400,22 @@ impl ValidatedModule {
         kernel_index: usize,
         constant_values: &[u32],
     ) -> Result<Option<Self>, ValidationError> {
-        self.lower_mem_tiles_impl(kernel_index, constant_values, true)
+        self.lower_mem_tiles_impl(kernel_index, constant_values, true, false)
+    }
+    /// Preserve matrix views and collective copies for target-specific emission.
+    pub fn lower_scalar_mem_tile_accesses(
+        &self,
+        kernel_index: usize,
+        constant_values: &[u32],
+    ) -> Result<Option<Self>, ValidationError> {
+        self.lower_mem_tiles_impl(kernel_index, constant_values, true, true)
     }
     fn lower_mem_tiles_impl(
         &self,
         kernel_index: usize,
         constant_values: &[u32],
         preserve: bool,
+        preserve_copies: bool,
     ) -> Result<Option<Self>, ValidationError> {
         let has_views = self
             .module
@@ -450,9 +459,15 @@ impl ValidatedModule {
             &mut module.kernels[0].routine,
             specialized.kernel.constants.clone(),
             preserve,
+            preserve_copies,
         )?;
         for function in &mut module.functions {
-            lower_routine(&mut function.routine, BTreeMap::new(), preserve)?;
+            lower_routine(
+                &mut function.routine,
+                BTreeMap::new(),
+                preserve,
+                preserve_copies,
+            )?;
         }
         let lowered = Self { module };
         #[cfg(debug_assertions)]
@@ -464,6 +479,7 @@ fn lower_routine(
     r: &mut Routine,
     constants: BTreeMap<ConstantId, u32>,
     preserve: bool,
+    preserve_copies: bool,
 ) -> Result<(), ValidationError> {
     if !r.header.variables.iter().any(|v| {
         matches!(
@@ -583,7 +599,7 @@ fn lower_routine(
                 Instruction::TileCopy {
                     source,
                     destination,
-                } => {
+                } if !preserve_copies => {
                     if matches!(block.merge, Some(Merge::Loop { .. })) {
                         return Err(ValidationError(
                             "tile copy in a loop header must be moved into the loop body".into(),

@@ -19,6 +19,28 @@ pub enum Algorithm {
     All,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum Backend {
+    #[default]
+    Auto,
+    Cuda,
+    Vulkan,
+}
+
+impl Backend {
+    pub fn device(self) -> Result<mimir::Device> {
+        let backend = match self {
+            Self::Auto => return Ok(mimir::default_device()?),
+            Self::Cuda => "cuda",
+            Self::Vulkan => "vulkan",
+        };
+        mimir::Device::discover_backend(backend)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("no {backend} device is available in this build").into())
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     version,
@@ -26,6 +48,9 @@ pub enum Algorithm {
     after_help = "All kernels accumulate and output f32. The default workload is A[1024,1024] times B[1024,1024].\nEach table includes a single-threaded scalar f32 CPU baseline on the same quantized inputs.\nThe portable variant uses supported native subgroup matrices, with reported scalar fallback.\nGPU timings include submission and synchronization, not GPU timestamps. Speedup compares warmed medians; transfers are excluded."
 )]
 pub struct Args {
+    /// GPU backend to benchmark
+    #[arg(long, value_enum, default_value = "auto")]
+    pub backend: Backend,
     /// Input precision (f16 is an alias for fp16)
     #[arg(long, value_enum, default_value = "all")]
     pub precision: Precision,
@@ -109,6 +134,12 @@ mod tests {
         assert_eq!(args.shapes().unwrap()[0].k, 65);
         assert_eq!(args.iterations, 5);
         assert!(args.details);
+        assert_eq!(
+            Args::try_parse_from(["matmul", "--backend", "cuda"])
+                .unwrap()
+                .backend,
+            Backend::Cuda
+        );
         assert!(matches!(
             Args::try_parse_from(["matmul", "--tune"]).unwrap().tune,
             Some(TuneClock::Device)
