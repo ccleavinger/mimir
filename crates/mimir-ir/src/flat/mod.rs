@@ -4,8 +4,9 @@
 //!
 //! [`Kernel`] and [`DeviceFunction`] contain a [`Routine`]: a [`Header`] followed
 //! by a [`Body`] of structured basic blocks. Header parameter order defines the
-//! invocation interface; constant order defines the independent u32 tuning
-//! interface. Variables declare every SSA value and allocation. Each SSA value
+//! invocation interface. Header constant order defines the specialization
+//! interface for positional u32 values. Variables declare every SSA value and
+//! allocation. Each SSA value
 //! is defined exactly once by an instruction or a block argument. All ID spaces
 //! are routine-local except module-local function IDs. There are no type IDs.
 //!
@@ -41,8 +42,9 @@
 //! IR, so backends can consume both without reconstructing instruction identity.
 //!
 //! Derived constants use checked u32 arithmetic; overflow, underflow and zero
-//! divisors are errors. Allocations must have positive length. Every scalar uses
-//! a four-byte memory slot; stored booleans use 0 or 1. Backends check their byte
+//! divisors are errors. Allocations must have positive length. F16/BF16 use dense two-byte storage; other scalars retain four-byte
+//! storage slots until the separate bool-layout migration. Launch scalars always
+//! use four-byte slots; stored booleans use 0 or 1. Backends check their byte
 //! limits through [`SpecializedRoutine::check_allocation_limits`] and apply any
 //! additional target constraints. Local limits are per routine/invocation;
 //! workgroup limits are per kernel/workgroup.
@@ -66,15 +68,24 @@
 //! order and ordered interfaces remain significant; arbitrary algebraic or CFG
 //! equivalence is not inferred. Caller identities include callee identities.
 //!
-//! [`SpecializedKernel::variant_key`] adds tuning values and explicit backend
-//! target/options fingerprints. Runtime compilation and caching are separate
+//! [`SpecializedKernel::variant_key`] adds kernel constant values and
+//! explicit backend target and options fingerprints. Runtime compilation and caching are separate
 //! consumers of these keys. This module does not manage a runtime cache.
 //!
 //! Serde supports editable IR artifacts; deserialized modules require validation.
 //! Canonical bytes use a versioned postcard schema for identity, not a finalized
 //! GPU instruction encoding. Semantic/schema changes require a new identity
 //! version. The Rust-oriented AST lives separately in `mimir-ast`.
+mod capability;
+mod collective;
+pub use capability::{CapabilityKind, TargetProfile};
+pub use collective::subgroup_matrices_are_uniform;
+pub use reg_tile::{matrix_argument_shapes, subgroup_tile_budget, SUBGROUP_TILE_ELEMENTS_PER_LANE};
+mod target;
+pub use target::TargetSpecializationError;
 mod identity;
+mod mem_tile;
+mod reg_tile;
 mod specialize;
 mod types;
 mod validate;
@@ -86,4 +97,7 @@ pub use types::*;
 pub use validate::{ValidatedModule, ValidationError};
 
 mod artifact;
-pub use artifact::{ARTIFACT_VERSION, ArtifactError};
+pub use artifact::{ArtifactError, ARTIFACT_VERSION};
+
+pub use crate::low_precision::LowPrecisionSupport;
+pub use crate::matrix::CooperativeMatrixProperty;

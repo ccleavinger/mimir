@@ -1,13 +1,16 @@
 use mimir::{Argument, Runtime, mimir_global};
+
 use std::time::Instant;
 #[mimir_global]
-fn increment(values: &mut [u32]) {
-    let i: u32 = global_id.x;
-    values[i] = values[i] + 1u32;
+fn increment(values: &mut [usize]) {
+    let i: usize = global_id.x;
+    values[i] = values[i] + 1usize;
 }
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let runtime = Runtime::new()?;
+
     println!("linked registration: {:?}", start.elapsed());
     let handle = runtime.kernel(increment)?;
     let bytes = handle.ir().module().to_bytes()?;

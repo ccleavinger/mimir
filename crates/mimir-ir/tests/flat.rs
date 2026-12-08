@@ -63,7 +63,7 @@ fn base() -> Module {
 fn r(m: &mut Module) -> &mut Routine {
     &mut m.kernels[0].routine
 }
-fn tuning() -> Module {
+fn module_with_constants() -> Module {
     let mut m = base();
     let h = &mut r(&mut m).header;
     h.constants = vec![ConstantId(7)];
@@ -83,7 +83,7 @@ fn tuning() -> Module {
 }
 #[test]
 fn specializes_allocations_and_separates_variant_identity() {
-    let m = tuning().validate().unwrap();
+    let m = module_with_constants().validate().unwrap();
     let small = m.specialize_kernel(0, &[8]).unwrap();
     let large = m.specialize_kernel(0, &[16]).unwrap();
     assert_eq!(small.kernel.allocations[0].length, 64);
@@ -112,12 +112,12 @@ fn specializes_allocations_and_separates_variant_identity() {
 }
 #[test]
 fn invalid_constant_arithmetic_and_allocations_fail_specialization() {
-    let m = tuning().validate().unwrap();
+    let m = module_with_constants().validate().unwrap();
     assert!(m.specialize_kernel(0, &[]).is_err());
     assert!(m.specialize_kernel(0, &[0]).is_err());
     assert!(m.specialize_kernel(0, &[u32::MAX]).is_err());
     for op in [ConstantOp::Div, ConstantOp::Rem, ConstantOp::Sub] {
-        let mut m = tuning();
+        let mut m = module_with_constants();
         let d = &mut r(&mut m).header.derived_constants[0];
         d.op = op;
         d.lhs = ConstantOperand::Literal(0);
@@ -131,10 +131,10 @@ fn invalid_constant_arithmetic_and_allocations_fail_specialization() {
 }
 #[test]
 fn rejects_constant_cycles_and_undeclared_dependencies() {
-    let mut m = tuning();
+    let mut m = module_with_constants();
     r(&mut m).header.derived_constants[0].rhs = c(8);
     assert!(m.validate().is_err());
-    let mut m = tuning();
+    let mut m = module_with_constants();
     r(&mut m).header.derived_constants[0].rhs = c(99);
     assert!(m.validate().is_err());
 }
@@ -283,7 +283,7 @@ fn rejects_unstructured_and_unknown_control_flow() {
     assert!(m.validate().is_err());
 }
 fn called() -> Module {
-    let mut m = tuning();
+    let mut m = module_with_constants();
     let r = r(&mut m);
     r.header.parameters = vec![Parameter {
         id: ParameterId(1),
@@ -342,7 +342,7 @@ fn called() -> Module {
     m
 }
 #[test]
-fn functions_receive_resources_and_tuning_values_explicitly() {
+fn functions_receive_resources_and_constant_values_explicitly() {
     let m = called().validate().unwrap();
     let s = m.specialize_kernel(0, &[4]).unwrap();
     assert_eq!(s.functions.len(), 1);
@@ -488,7 +488,7 @@ fn identity_ignores_names_ids_and_incidental_table_order() {
 }
 #[test]
 fn constant_identity_normalizes_ids_dependency_order_and_duplicates() {
-    let mut a = tuning();
+    let mut a = module_with_constants();
     r(&mut a).header.derived_constants.push(DerivedConstant {
         id: ConstantId(20),
         op: ConstantOp::Add,
@@ -561,12 +561,12 @@ fn serialized_module_requires_revalidation() {
 
 #[test]
 fn canonical_form_is_idempotent() {
-    for module in [base(), diamond(), looping(), tuning()] {
+    for module in [base(), diamond(), looping(), module_with_constants()] {
         let original = module.validate().unwrap();
         let bytes = original.canonical_kernel_bytes(0).unwrap();
         let (version, routine, dependencies): (u32, Routine, Vec<SemanticHash>) =
             postcard::from_bytes(&bytes).unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 7);
         assert!(dependencies.is_empty());
         let canonical = Module {
             kernels: vec![Kernel {
@@ -600,10 +600,12 @@ fn function_hash_dependencies_propagate_through_multiple_calls() {
     let original = m.clone().validate().unwrap();
     let specialized = original.specialize_kernel(0, &[4]).unwrap();
     assert_eq!(specialized.functions.len(), 2);
-    assert!(specialized
-        .functions
-        .keys()
-        .all(|i| i.constants == vec![16]));
+    assert!(
+        specialized
+            .functions
+            .keys()
+            .all(|i| i.constants == vec![16])
+    );
     m.functions[1].routine.body.blocks[0]
         .instructions
         .insert(0, Instruction::Barrier);

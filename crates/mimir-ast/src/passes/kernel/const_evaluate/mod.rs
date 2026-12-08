@@ -72,6 +72,7 @@ impl KernelAstPass for ConstEvaluator {
                 RichConstExpr::new(ConstExpr::Literal(*literal), expr.span.clone())
                     .set_p(expr.is_parenthesized),
             )),
+            crate::MimirExpr::TileLoad { .. } => Ok(None),
             crate::MimirExpr::Call { .. } => Ok(None),
             crate::MimirExpr::Var(_) => Ok(None),
             crate::MimirExpr::Index { .. } => Ok(None),

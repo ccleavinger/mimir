@@ -51,3 +51,44 @@ impl ToTokens for SourceFunction {
         out.extend(quote! {#(#attrs)* #vis #sig #body});
     }
 }
+
+impl SourceFunction {
+    /// Map a frontend byte range back to original token spans, retaining the
+    /// smallest available source location instead of blaming the kernel name.
+    pub fn error(
+        &self,
+        range: std::ops::Range<usize>,
+        message: impl std::fmt::Display,
+    ) -> syn::Error {
+        fn find(
+            tokens: TokenStream,
+            range: &std::ops::Range<usize>,
+            spans: &mut Vec<proc_macro2::Span>,
+        ) {
+            for token in tokens {
+                if let TokenTree::Group(group) = &token {
+                    find(group.stream(), range, spans);
+                } else {
+                    let span = token.span();
+                    let bytes = span.byte_range();
+                    if bytes.start < range.end && range.start < bytes.end {
+                        spans.push(span);
+                    }
+                }
+            }
+        }
+        let mut spans = Vec::new();
+        find(self.body.clone(), &range, &mut spans);
+        let span = spans
+            .first()
+            .copied()
+            .map(|first| {
+                spans
+                    .last()
+                    .and_then(|last| first.join(*last))
+                    .unwrap_or(first)
+            })
+            .unwrap_or_else(|| self.sig.ident.span());
+        syn::Error::new(span, message.to_string())
+    }
+}

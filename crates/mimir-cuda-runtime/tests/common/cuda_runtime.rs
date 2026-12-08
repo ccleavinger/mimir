@@ -1,5 +1,5 @@
-//! Inject the real FFI boundary, not a separate backend implementation. Tests
-//! exercise context stacks, raw argument pointers, cleanup and error propagation.
+// These tests inject the real FFI boundary and verify context stacks, argument
+// pointers, cleanup, and error propagation.
 use super::*;
 use mimir_ir::flat::*;
 use mimir_runtime_core::KernelHandle;
@@ -12,23 +12,29 @@ use std::{
 
 static SERIAL: Mutex<()> = Mutex::new(());
 static MOCK: LazyLock<Mutex<Mock>> = LazyLock::new(|| Mutex::new(Mock::default()));
+
 thread_local! { static STACK: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) }; }
+
 fn current() -> usize {
     STACK.with(|s| s.borrow().last().copied().unwrap_or(0))
 }
+
 fn mock() -> MutexGuard<'static, Mock> {
     MOCK.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
+
 struct Memory {
     context: usize,
     bytes: Vec<u8>,
 }
+
 struct ModuleRecord {
     context: usize,
     parameters: Vec<usize>,
     ptx: String,
 }
+
 #[derive(Clone)]
 struct Submission {
     arguments: Vec<u64>,
@@ -36,6 +42,7 @@ struct Submission {
     block: [u32; 3],
     context: usize,
 }
+
 struct Mock {
     next: usize,
     count: i32,
@@ -63,6 +70,7 @@ struct Mock {
     trace: Vec<&'static str>,
     destroyed_live_resources: bool,
 }
+
 impl Default for Mock {
     fn default() -> Self {
         Self {
@@ -104,11 +112,13 @@ impl Default for Mock {
         }
     }
 }
+
 impl Mock {
     fn handle(&mut self) -> usize {
         self.next += 1;
         self.next
     }
+
     fn failure(&mut self, name: &str) -> i32 {
         match self.fail {
             Some((operation, status)) if name == operation => {
@@ -118,14 +128,17 @@ impl Mock {
             _ => 0,
         }
     }
+
     fn valid_context(&self) -> bool {
         self.contexts.contains(&current())
     }
 }
+
 struct Harness {
     _serial: MutexGuard<'static, ()>,
     driver: Arc<Driver>,
 }
+
 impl Harness {
     fn new() -> Self {
         let serial = SERIAL
@@ -141,6 +154,7 @@ impl Harness {
                 device_pci: Some(device_pci),
                 device_luid: Some(device_luid),
                 device_memory: Some(device_memory),
+                events: None,
                 init,
                 driver_version,
                 device_count,
@@ -169,74 +183,125 @@ impl Harness {
             }),
         }
     }
+
     fn devices(&self) -> Vec<Arc<dyn DeviceBackend>> {
         discover_with(self.driver.clone()).unwrap()
     }
 }
+
 impl Drop for Harness {
     fn drop(&mut self) {
         STACK.with(|s| s.borrow_mut().clear());
     }
 }
 
+extern "system" fn event_create(event: *mut Handle, _: c_uint) -> Status {
+    let mut m = mock();
+    assert!(m.valid_context());
+    let id = m.handle();
+    unsafe { *event = id as Handle };
+    m.trace.push("event_create");
+    0
+}
+
+extern "system" fn event_record(_: Handle, stream: Handle) -> Status {
+    let mut m = mock();
+    assert_eq!(m.streams.get(&(stream as usize)), Some(&current()));
+    m.trace.push("event_record");
+    0
+}
+
+extern "system" fn event_elapsed(milliseconds: *mut f32, _: Handle, _: Handle) -> Status {
+    let mut m = mock();
+    assert!(m.valid_context());
+    assert_eq!(m.syncs, 1);
+    unsafe { *milliseconds = 1.25 };
+    m.trace.push("event_elapsed");
+    0
+}
+
+extern "system" fn event_destroy(_: Handle) -> Status {
+    let mut m = mock();
+    assert!(m.valid_context());
+    m.trace.push("event_destroy");
+    0
+}
+
 extern "system" fn init(_: c_uint) -> Status {
     mock().failure("init")
 }
+
 extern "system" fn driver_version(value: *mut c_int) -> Status {
     unsafe {
         *value = 12090;
     }
     0
 }
+
 extern "system" fn device_count(value: *mut c_int) -> Status {
     unsafe {
         *value = mock().count;
     }
     0
 }
+
 extern "system" fn device_get(value: *mut c_int, ordinal: c_int) -> Status {
     unsafe {
         *value = ordinal;
     }
     0
 }
+
 extern "system" fn device_name(value: *mut c_char, length: c_int, _: c_int) -> Status {
     let name = b"Mock NVIDIA device\0";
     if length < name.len() as i32 {
         return 1;
     }
+
     unsafe {
         ptr::copy_nonoverlapping(name.as_ptr(), value.cast(), name.len());
     }
+
     0
 }
+
 extern "system" fn device_attribute(value: *mut c_int, attribute: c_int, _: c_int) -> Status {
     let m = mock();
+
     let result = match attribute {
         COMPUTE_CAPABILITY_MAJOR => m.major,
         COMPUTE_CAPABILITY_MINOR => m.minor,
         _ => *m.limits.get(&attribute).unwrap_or(&0),
     };
+
     unsafe {
         *value = result;
     }
+
     0
 }
+
 extern "system" fn context_create(value: *mut Handle, _: c_uint, _: c_int) -> Status {
     let mut m = mock();
+
     let failure = m.failure("context_create");
     if failure != 0 {
         return failure;
     }
+
     let id = m.handle();
     m.contexts.insert(id);
     m.created += 1;
+
     STACK.with(|s| s.borrow_mut().push(id));
+
     unsafe {
         *value = id as Handle;
     }
+
     0
 }
+
 extern "system" fn context_destroy(context: Handle) -> Status {
     let mut m = mock();
     let context = context as usize;
@@ -252,8 +317,10 @@ extern "system" fn context_destroy(context: Handle) -> Status {
     STACK.with(|s| s.borrow_mut().retain(|c| *c != context));
     0
 }
+
 extern "system" fn context_push(context: Handle) -> Status {
     let mut m = mock();
+
     let failure = m.failure("context_push");
     if failure != 0 {
         return failure;
@@ -261,9 +328,12 @@ extern "system" fn context_push(context: Handle) -> Status {
     if !m.contexts.contains(&(context as usize)) {
         return 201;
     }
+
     STACK.with(|s| s.borrow_mut().push(context as usize));
+
     0
 }
+
 extern "system" fn context_pop(value: *mut Handle) -> Status {
     let context = STACK.with(|s| s.borrow_mut().pop());
     match context {
@@ -276,11 +346,13 @@ extern "system" fn context_pop(value: *mut Handle) -> Status {
         None => 201,
     }
 }
+
 extern "system" fn context_sync() -> Status {
     let mut m = mock();
     m.context_syncs += 1;
     m.failure("context_sync")
 }
+
 extern "system" fn stream_create(value: *mut Handle, flags: c_uint) -> Status {
     let mut m = mock();
     let failure = m.failure("stream_create");
@@ -295,8 +367,10 @@ extern "system" fn stream_create(value: *mut Handle, flags: c_uint) -> Status {
     unsafe {
         *value = id as Handle;
     }
+
     0
 }
+
 extern "system" fn stream_destroy(stream: Handle) -> Status {
     let mut m = mock();
     if m.streams.get(&(stream as usize)) != Some(&current()) {
@@ -304,8 +378,10 @@ extern "system" fn stream_destroy(stream: Handle) -> Status {
     }
     m.streams.remove(&(stream as usize));
     m.trace.push("destroy_stream");
+
     0
 }
+
 extern "system" fn stream_sync(stream: Handle) -> Status {
     let mut m = mock();
     m.syncs += 1;
@@ -314,6 +390,7 @@ extern "system" fn stream_sync(stream: Handle) -> Status {
     }
     m.failure("stream_sync")
 }
+
 extern "system" fn mem_alloc(value: *mut DevicePtr, bytes: usize) -> Status {
     let mut m = mock();
     let failure = m.failure("mem_alloc");
@@ -335,8 +412,10 @@ extern "system" fn mem_alloc(value: *mut DevicePtr, bytes: usize) -> Status {
     unsafe {
         *value = pointer;
     }
+
     0
 }
+
 extern "system" fn mem_free(pointer: DevicePtr) -> Status {
     let mut m = mock();
     if m.memory.get(&pointer).map(|b| b.context) != Some(current()) {
@@ -345,8 +424,10 @@ extern "system" fn mem_free(pointer: DevicePtr) -> Status {
     m.memory.remove(&pointer);
     m.frees += 1;
     m.trace.push("free");
+
     0
 }
+
 extern "system" fn copy_to_device(
     pointer: DevicePtr,
     source: *const c_void,
@@ -365,8 +446,10 @@ extern "system" fn copy_to_device(
     }
     memory.bytes[..bytes]
         .copy_from_slice(unsafe { std::slice::from_raw_parts(source.cast(), bytes) });
+
     0
 }
+
 extern "system" fn copy_to_host(
     destination: *mut c_void,
     pointer: DevicePtr,
@@ -388,6 +471,7 @@ extern "system" fn copy_to_host(
     }
     0
 }
+
 extern "system" fn module_load(
     value: *mut Handle,
     image: *const c_void,
@@ -446,8 +530,10 @@ extern "system" fn module_load(
     unsafe {
         *value = id as Handle;
     }
+
     0
 }
+
 extern "system" fn module_unload(module: Handle) -> Status {
     let mut m = mock();
     if m.modules.get(&(module as usize)).map(|r| r.context) != Some(current()) {
@@ -457,8 +543,10 @@ extern "system" fn module_unload(module: Handle) -> Status {
     m.functions.retain(|_, id| *id != module as usize);
     m.unloads += 1;
     m.trace.push("unload");
+
     0
 }
+
 extern "system" fn module_function(
     value: *mut Handle,
     module: Handle,
@@ -480,8 +568,10 @@ extern "system" fn module_function(
     unsafe {
         *value = id as Handle;
     }
+
     0
 }
+
 extern "system" fn function_attribute(value: *mut c_int, attribute: c_int, _: Handle) -> Status {
     let mut m = mock();
     let failure = m.failure("function_attribute");
@@ -495,8 +585,10 @@ extern "system" fn function_attribute(value: *mut c_int, attribute: c_int, _: Ha
             _ => 0,
         };
     }
+
     0
 }
+
 #[allow(clippy::too_many_arguments)]
 extern "system" fn launch(
     function: Handle,
@@ -549,14 +641,18 @@ extern "system" fn launch(
         block: [bx, by, bz],
         context: current(),
     });
+
     0
 }
+
 extern "system" fn error_name(_: Status, value: *mut *const c_char) -> Status {
     unsafe {
         *value = c"CUDA_ERROR_MOCK".as_ptr();
     }
+
     0
 }
+
 extern "system" fn error_string(_: Status, value: *mut *const c_char) -> Status {
     unsafe {
         *value = c"mock driver failure".as_ptr();
@@ -564,7 +660,7 @@ extern "system" fn error_string(_: Status, value: *mut *const c_char) -> Status 
     0
 }
 
-fn kernel(types: &[Type], tuning: bool) -> KernelHandle {
+fn kernel(types: &[Type], has_constants: bool) -> KernelHandle {
     let module = Module {
         kernels: vec![Kernel {
             debug: DebugInfo::default(),
@@ -578,7 +674,11 @@ fn kernel(types: &[Type], tuning: bool) -> KernelHandle {
                             ty: *ty,
                         })
                         .collect(),
-                    constants: if tuning { vec![ConstantId(0)] } else { vec![] },
+                    constants: if has_constants {
+                        vec![ConstantId(0)]
+                    } else {
+                        vec![]
+                    },
                     ..Header::default()
                 },
                 body: Body {
@@ -599,6 +699,7 @@ fn kernel(types: &[Type], tuning: bool) -> KernelHandle {
     .unwrap();
     KernelHandle::new(Arc::new(module), 0).unwrap()
 }
+
 fn buffer_type(element: ScalarType) -> Type {
     Type::Buffer {
         element,
@@ -606,16 +707,54 @@ fn buffer_type(element: ScalarType) -> Type {
         access: Access::ReadWrite,
     }
 }
+
 fn submit(
     device: &dyn DeviceBackend,
     kernel: &KernelHandle,
-    tuning: &[u32],
+    constant_values: &[u32],
     block: [u32; 3],
     arguments: &[Argument<'_>],
 ) -> ExecutionResult<()> {
-    let launch = Launch::new(device, kernel, tuning, [2, 1, 1], block, arguments)?;
+    let launch = Launch::new(device, kernel, constant_values, [2, 1, 1], block, arguments)?;
     // All mock kernels have no memory accesses and no execution preconditions.
     unsafe { device.launch(&launch) }
+}
+
+#[test]
+fn prepared_timed_launch_records_cuda_events_around_a_single_dispatch() {
+    let mut harness = Harness::new();
+    Arc::get_mut(&mut harness.driver).unwrap().events = Some(EventApi {
+        create: event_create,
+        destroy: event_destroy,
+        record: event_record,
+        elapsed: event_elapsed,
+    });
+    let devices = harness.devices();
+    let device = devices[0].as_ref();
+    let kernel = kernel(&[], false);
+    let launch = Launch::new(device, &kernel, &[], [1; 3], [1; 3], &[]).unwrap();
+    device.prepare(&launch).unwrap();
+    assert!(mock().submissions.is_empty());
+    let elapsed = unsafe { device.launch_timed(&launch) }.unwrap().unwrap();
+    assert_eq!(elapsed, std::time::Duration::from_micros(1250));
+    let m = mock();
+    assert_eq!((m.loads, m.submissions.len()), (1, 1));
+    assert_eq!(
+        m.trace
+            .iter()
+            .copied()
+            .filter(|action| action.starts_with("event_"))
+            .collect::<Vec<_>>(),
+        [
+            "event_create",
+            "event_create",
+            "event_record",
+            "event_record",
+            "event_elapsed",
+            "event_destroy",
+            "event_destroy"
+        ],
+    );
 }
 
 #[test]
@@ -631,7 +770,7 @@ fn discovery_handles_absence_unsupported_gpus_and_initialization_errors() {
     assert_eq!(mock().created, 0);
     mock().fail = Some(("init", 803));
     let error = discover_with(h.driver.clone()).err().unwrap();
-    assert!(error.0.contains("cuInit") && error.0.contains("803"));
+    assert!(error.message().contains("cuInit") && error.message().contains("803"));
 }
 
 #[test]
@@ -796,7 +935,7 @@ fn errors_release_allocations_modules_and_restore_contexts() {
     let kernel = kernel(&[], false);
     mock().fail = Some(("module_load", 218));
     let error = submit(device.as_ref(), &kernel, &[], [1; 3], &[]).unwrap_err();
-    assert!(error.0.contains("mock PTX JIT diagnostic"));
+    assert!(error.message().contains("mock PTX JIT diagnostic"));
     assert_eq!(current(), 0xfeed);
     mock().fail = Some(("module_function", 500));
     assert!(submit(device.as_ref(), &kernel, &[], [1; 3], &[]).is_err());
@@ -811,7 +950,7 @@ fn errors_release_allocations_modules_and_restore_contexts() {
     assert!(
         submit(device.as_ref(), &kernel, &[], [1; 3], &[])
             .unwrap_err()
-            .0
+            .message()
             .contains("cuStreamSynchronize")
     );
     assert_eq!(mock().context_syncs, 1);
@@ -882,7 +1021,7 @@ fn transfer_and_submission_errors_are_not_silenced() {
             .buffer(ScalarType::U32, &[1])
             .err()
             .unwrap()
-            .0
+            .message()
             .contains("cuMemAlloc")
     );
     mock().fail = Some(("context_sync", 700));
@@ -892,7 +1031,7 @@ fn transfer_and_submission_errors_are_not_silenced() {
             .buffer(ScalarType::U32, &[1])
             .err()
             .unwrap()
-            .0
+            .message()
             .contains("after upload")
     );
     {
@@ -905,7 +1044,7 @@ fn transfer_and_submission_errors_are_not_silenced() {
         device
             .read(buffer.as_ref())
             .unwrap_err()
-            .0
+            .message()
             .contains("cuMemcpyDtoH")
     );
     let kernel = kernel(&[], false);
@@ -913,7 +1052,7 @@ fn transfer_and_submission_errors_are_not_silenced() {
     assert!(
         submit(device.as_ref(), &kernel, &[], [1; 3], &[])
             .unwrap_err()
-            .0
+            .message()
             .contains("cuLaunchKernel")
     );
     assert_eq!(mock().syncs, 1);
@@ -945,7 +1084,7 @@ fn shared_memory_limits_are_checked_before_and_after_jit() {
     assert!(
         submit(device, &base, &[], [1; 3], &[])
             .unwrap_err()
-            .0
+            .message()
             .contains("compiled kernel resource limits")
     );
     assert_eq!(mock().loads, 1);

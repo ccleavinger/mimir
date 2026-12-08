@@ -6,8 +6,8 @@ use std::time::Instant;
 const BATCH: usize = 64;
 
 #[mimir_global]
-fn output_gradient(logits: &[f32], labels: &[i32], grad: &mut [f32], batch: i32) {
-    let row = (block_idx.x * block_dim.x + thread_idx.x) as i32;
+fn output_gradient(logits: &[f32], labels: &[i32], grad: &mut [f32], batch: usize) {
+    let row = (block_idx.x * block_dim.x + thread_idx.x) as usize;
     if row < batch {
         let mut largest = logits[row * 10];
         for j in 1..10 {
@@ -19,7 +19,7 @@ fn output_gradient(logits: &[f32], labels: &[i32], grad: &mut [f32], batch: i32)
         }
         for j in 0..10 {
             let mut v = exp(logits[row * 10 + j] - largest) / sum;
-            if j == labels[row] {
+            if j == labels[row] as usize {
                 v -= 1.0;
             }
             grad[row * 10 + j] = v / batch as f32;
@@ -33,11 +33,11 @@ fn backward(
     weights: &[f32],
     activation: &[f32],
     previous: &mut [f32],
-    inputs: i32,
-    outputs: i32,
-    count: i32,
+    inputs: usize,
+    outputs: usize,
+    count: usize,
 ) {
-    let i = (block_idx.x * block_dim.x + thread_idx.x) as i32;
+    let i = (block_idx.x * block_dim.x + thread_idx.x) as usize;
     if i < count {
         let row = i / inputs;
         let col = i % inputs;
@@ -58,11 +58,12 @@ fn weight_gradient(
     input: &[f32],
     grad: &[f32],
     dw: &mut [f32],
-    inputs: i32,
-    outputs: i32,
-    batch: i32,
+    inputs: usize,
+    outputs: usize,
+    batch: usize,
 ) {
-    let i = (block_idx.x * block_dim.x + thread_idx.x) as i32;
+    let i = (block_idx.x * block_dim.x + thread_idx.x);
+
     if i < inputs * outputs {
         let row = i / outputs;
         let col = i % outputs;
@@ -75,8 +76,8 @@ fn weight_gradient(
 }
 
 #[mimir_global]
-fn bias_gradient(grad: &[f32], db: &mut [f32], outputs: i32, batch: i32) {
-    let i = (block_idx.x * block_dim.x + thread_idx.x) as i32;
+fn bias_gradient(grad: &[f32], db: &mut [f32], outputs: usize, batch: usize) {
+    let i = (block_idx.x * block_dim.x + thread_idx.x) as usize;
     if i < outputs {
         let mut sum = 0.0f32;
         for b in 0..batch {
@@ -92,12 +93,12 @@ fn adam(
     grad: &[f32],
     mean: &mut [f32],
     variance: &mut [f32],
-    count: i32,
+    count: usize,
     lr: f32,
     correction1: f32,
     correction2: f32,
 ) {
-    let i = (block_idx.x * block_dim.x + thread_idx.x) as i32;
+    let i = (block_idx.x * block_dim.x + thread_idx.x) as usize;
     if i < count {
         let g = grad[i];
         let m = 0.9 * mean[i] + 0.1 * g;
@@ -135,7 +136,7 @@ fn train_batch(
     let mut grad = zeros(batch * OUTPUT)?;
     // All launches write disjoint output slots; separate buffers preserve forward activations.
     unsafe {
-        launch!(output_gradient<<<[(batch as u32).div_ceil(64),1,1],[64,1,1]>>>(a.last().unwrap(),&labels,&grad,batch as i32))?;
+        launch!(output_gradient<<<[(batch as u32).div_ceil(64),1,1],[64,1,1]>>>(a.last().unwrap(),&labels,&grad,batch as u32))?;
     }
     for index in (0..model.layers.len()).rev() {
         let l = &model.layers[index];
@@ -145,7 +146,7 @@ fn train_batch(
             let previous = zeros(count)?;
             // Propagate using the current weights before Adam changes them.
             unsafe {
-                launch!(backward<<<[(count as u32).div_ceil(128),1,1],[128,1,1]>>>(&grad,&l.weights,&a[index],&previous,l.inputs as i32,l.outputs as i32,count as i32))?;
+                launch!(backward<<<[(count as u32).div_ceil(128),1,1],[128,1,1]>>>(&grad,&l.weights,&a[index],&previous,l.inputs as u32,l.outputs as u32,count as u32))?;
             }
             Some(previous)
         } else {
@@ -153,10 +154,10 @@ fn train_batch(
         };
         let count = l.inputs * l.outputs;
         unsafe {
-            launch!(weight_gradient<<<[(count as u32).div_ceil(128),1,1],[128,1,1]>>>(&a[index],&grad,&o.dw,l.inputs as i32,l.outputs as i32,batch as i32))?;
-            launch!(bias_gradient<<<[(l.outputs as u32).div_ceil(128),1,1],[128,1,1]>>>(&grad,&o.db,l.outputs as i32,batch as i32))?;
-            launch!(adam<<<[(count as u32).div_ceil(128),1,1],[128,1,1]>>>(&l.weights,&o.dw,&o.mw,&o.vw,count as i32,lr,1.0-0.9f32.powi(step),1.0-0.999f32.powi(step)))?;
-            launch!(adam<<<[(l.outputs as u32).div_ceil(128),1,1],[128,1,1]>>>(&l.bias,&o.db,&o.mb,&o.vb,l.outputs as i32,lr,1.0-0.9f32.powi(step),1.0-0.999f32.powi(step)))?;
+            launch!(weight_gradient<<<[(count as u32).div_ceil(128),1,1],[128,1,1]>>>(&a[index],&grad,&o.dw,l.inputs as u32,l.outputs as u32,batch as u32))?;
+            launch!(bias_gradient<<<[(l.outputs as u32).div_ceil(128),1,1],[128,1,1]>>>(&grad,&o.db,l.outputs as u32,batch as u32))?;
+            launch!(adam<<<[(count as u32).div_ceil(128),1,1],[128,1,1]>>>(&l.weights,&o.dw,&o.mw,&o.vw,count as u32,lr,1.0-0.9f32.powi(step),1.0-0.999f32.powi(step)))?;
+            launch!(adam<<<[(l.outputs as u32).div_ceil(128),1,1],[128,1,1]>>>(&l.bias,&o.db,&o.mb,&o.vb,l.outputs as u32,lr,1.0-0.9f32.powi(step),1.0-0.999f32.powi(step)))?;
         }
         if let Some(previous) = previous {
             grad = previous;
@@ -241,29 +242,39 @@ pub fn train_mnist() -> Result<(), Error> {
     let epochs = std::env::var("MNIST_EPOCHS")
         .unwrap_or_else(|_| "30".into())
         .parse::<usize>()?;
+
     if epochs == 0 {
         return Err("MNIST_EPOCHS must be positive".into());
     }
+
     let output = std::env::var("MNIST_OUTPUT").unwrap_or_else(|_| "mnist-model.json".into());
     let seed = std::env::var("MNIST_SEED")
         .unwrap_or_else(|_| "42".into())
         .parse::<u64>()?;
+
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+
     let (images, labels, test_images, test_labels) = dataset()?;
+
     let mut split = (0..60000).collect::<Vec<usize>>();
     split.shuffle(&mut rng);
+
     let (validation, training) = split.split_at(5000);
+
     let val_images = validation
         .iter()
         .flat_map(|i| images[i * INPUT..(i + 1) * INPUT].iter().copied())
         .collect::<Vec<_>>();
+
     let val_labels = validation.iter().map(|i| labels[*i]).collect::<Vec<_>>();
     let mut training = training.to_vec();
+
     let dims = [INPUT, 512, 128, OUTPUT];
     let layers=dims.windows(2).map(|d| {
         let scale=(6.0/d[0] as f32).sqrt();
         json!({"inputs":d[0],"outputs":d[1],"weights":(0..d[0]*d[1]).map(|_|rng.random_range(-scale..scale)).collect::<Vec<f32>>(),"bias":vec![0.0f32;d[1]]})
     }).collect::<Vec<_>>();
+
     let model = Model::from_value(&json!({"format_version":2,"layers":layers}))?;
     let optim = model
         .layers
@@ -279,6 +290,7 @@ pub fn train_mnist() -> Result<(), Error> {
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
+
     let start = Instant::now();
     let mut step = 0;
     let mut best = 0.0;
@@ -286,6 +298,7 @@ pub fn train_mnist() -> Result<(), Error> {
     println!(
         "Training 784 → 512 → 128 → 10; Adam; 55,000 training / 5,000 validation; seed {seed}"
     );
+
     for epoch in 0..epochs {
         training.shuffle(&mut rng);
         let lr = if epoch < 10 {
@@ -295,6 +308,7 @@ pub fn train_mnist() -> Result<(), Error> {
         } else {
             0.0001
         };
+
         for indices in training.chunks(BATCH) {
             let mut x = Vec::with_capacity(indices.len() * INPUT);
             let mut y = Vec::with_capacity(indices.len());
@@ -318,6 +332,7 @@ pub fn train_mnist() -> Result<(), Error> {
             step += 1;
             train_batch(&model, &optim, x, &y, step, lr)?;
         }
+
         let accuracy = evaluate(&model, &val_images, &val_labels)?;
         println!(
             "Epoch {}/{} · validation {:.2}% · elapsed {:.1}s",
@@ -331,6 +346,7 @@ pub fn train_mnist() -> Result<(), Error> {
             checkpoint = Some(snapshot(&model)?);
         }
     }
+
     let mut checkpoint = checkpoint.ok_or("training did not produce a valid checkpoint")?;
     let best_model = Model::from_value(&checkpoint)?;
     let test = evaluate(&best_model, &test_images, &test_labels)?;
@@ -339,6 +355,7 @@ pub fn train_mnist() -> Result<(), Error> {
         best * 100.0,
         test * 100.0
     );
+
     if test < 0.95 {
         return Err(format!(
             "test accuracy {:.2}% is below 95%; existing output was not replaced",
@@ -346,6 +363,7 @@ pub fn train_mnist() -> Result<(), Error> {
         )
         .into());
     }
+
     checkpoint["metrics"] = json!({"validation_accuracy":best,"test_accuracy":test,"test_samples":10000,"seed":seed,"epochs":epochs});
     let temp = format!("{output}.tmp");
     std::fs::write(&temp, serde_json::to_vec(&checkpoint)?)?;
@@ -365,7 +383,7 @@ mod tests {
         let activation = GpuArray::from_slice(&[2.0f32, -3.0, 0.0])?;
         let previous = zeros(3)?;
         unsafe {
-            launch!(backward<<<[1,1,1],[32,1,1]>>>(&grad,&weights,&activation,&previous,3,2,3))?;
+            launch!(backward<<<[1,1,1],[32,1,1]>>>(&grad,&weights,&activation,&previous,3u32,2u32,3u32))?;
         }
         assert_eq!(previous.to_vec()?, vec![-8.0, 0.0, 0.0]);
         Ok(())
@@ -378,7 +396,7 @@ mod tests {
         let labels = GpuArray::from_slice(&[3i32, 7])?;
         let grad = zeros(20)?;
         unsafe {
-            launch!(output_gradient<<<[1,1,1],[32,1,1]>>>(&logits,&labels,&grad,2))?;
+            launch!(output_gradient<<<[1,1,1],[32,1,1]>>>(&logits,&labels,&grad,2u32))?;
         }
         let actual = grad.to_vec()?;
         for (i, value) in actual.into_iter().enumerate() {

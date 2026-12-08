@@ -163,7 +163,7 @@ fn strong_compatible(
     consistent && (compatible(members, candidates, matches) || same_uuid || same_luid)
 }
 
-pub(crate) fn select(devices: Vec<Device>) -> Vec<Device> {
+pub(crate) fn group(devices: Vec<Device>) -> Vec<Vec<Device>> {
     let candidates: Vec<_> = devices
         .into_iter()
         .map(|device| Candidate {
@@ -241,13 +241,12 @@ pub(crate) fn select(devices: Vec<Device>) -> Vec<Device> {
     resolved.sort_by_key(|members| *members.iter().min().unwrap());
     resolved
         .into_iter()
-        .map(|members| {
-            let winner = members
-                .iter()
-                .copied()
-                .min_by_key(|i| (std::cmp::Reverse(candidates[*i].device.priority()), *i))
-                .unwrap();
-            candidates[winner].device.clone()
+        .map(|mut members| {
+            members.sort_by_key(|&i| (std::cmp::Reverse(candidates[i].device.priority()), i));
+            members
+                .into_iter()
+                .map(|i| candidates[i].device.clone())
+                .collect()
         })
         .collect()
 }

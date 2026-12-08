@@ -36,13 +36,13 @@ impl DeviceBackend for Gpu {
         _: ScalarType,
         _: &[u32],
     ) -> ExecutionResult<Arc<dyn BufferBackend>> {
-        Err(ExecutionError("discovery-only test device".into()))
+        Err(ExecutionError::new("discovery-only test device".into()))
     }
     fn read(&self, _: &dyn BufferBackend) -> ExecutionResult<Vec<u32>> {
-        Err(ExecutionError("discovery-only test device".into()))
+        Err(ExecutionError::new("discovery-only test device".into()))
     }
     unsafe fn launch(&self, _: &Launch<'_>) -> ExecutionResult<()> {
-        Err(ExecutionError("discovery-only test device".into()))
+        Err(ExecutionError::new("discovery-only test device".into()))
     }
 }
 struct Provider(Vec<Arc<dyn DeviceBackend>>);
@@ -52,7 +52,10 @@ impl Backend for FailingProvider {
         self.0
     }
     fn discover(&self) -> ExecutionResult<Vec<Arc<dyn DeviceBackend>>> {
-        Err(ExecutionError(format!("{} initialization failed", self.0)))
+        Err(ExecutionError::new(format!(
+            "{} initialization failed",
+            self.0
+        )))
     }
 }
 
@@ -152,7 +155,7 @@ fn priority_replaces_duplicates_and_preserves_order_of_unrelated_hardware() {
     let high = gpu("cuda", 200, uuid(1));
     let other = gpu("vulkan", 100, uuid(2));
     let result = Device::discover_with_backends(&[
-        &Provider(vec![low, other.clone()]),
+        &Provider(vec![low.clone(), other.clone()]),
         &Provider(vec![high.clone()]),
     ])
     .unwrap();
@@ -161,6 +164,20 @@ fn priority_replaces_duplicates_and_preserves_order_of_unrelated_hardware() {
     assert_eq!(result[0].priority(), 200);
     assert_eq!(result[0].hardware_info(), high.hardware_info());
     assert_eq!(result[1].hardware_info(), other.hardware_info());
+    let grouped = Device::discover_groups_with_backends(&[
+        &Provider(vec![low, other.clone()]),
+        &Provider(vec![high]),
+    ])
+    .unwrap();
+    assert_eq!(grouped.len(), 2);
+    assert_eq!(
+        grouped[0]
+            .iter()
+            .map(Device::backend_name)
+            .collect::<Vec<_>>(),
+        ["cuda", "vulkan"]
+    );
+    assert_eq!(grouped[1][0].hardware_info(), other.hardware_info());
     // Priority is supplied by the implementation, not hard-coded to a backend name.
     let result = discover(vec![
         gpu("vulkan", usize::MAX, uuid(1)),

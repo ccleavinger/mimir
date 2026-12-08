@@ -1,21 +1,23 @@
 use mimir::{Runtime, mimir_global};
 #[mimir_global]
-pub fn add(values: &mut [u32], amount: u32) {
-    let i: u32 = global_id.x;
+pub fn add(values: &mut [usize], amount: usize) {
+    let i: usize = global_id.x;
     values[i] = values[i] + amount;
 }
 
 #[mimir_global]
-fn loop_kernel(values: &mut [u32]) {
-    let x: u32 = global_id.x;
-    let mut total: u32 = 0;
-    for i in 0u32..4u32 {
+fn loop_kernel(values: &mut [usize]) {
+    let x: usize = global_id.x;
+    let mut total: usize = 0;
+
+    for i in 0usize..4usize {
         if i < 2 {
             total = total + i;
         } else {
             total = total + 2;
         }
     }
+
     values[x] = total;
 }
 
@@ -40,6 +42,7 @@ fn rust_kernel_registers_flat_ir() {
 fn vulkan_executes_embedded_and_uploaded_kernels() {
     unsafe {
         use mimir::{Argument, ir::ScalarType};
+
         let runtime = Runtime::new().unwrap();
         let devices = runtime.devices().unwrap();
         let device = devices.first().expect("Vulkan compute device");
@@ -62,8 +65,10 @@ fn vulkan_executes_embedded_and_uploaded_kernels() {
         }
 
         assert_eq!(device.read(&buffer).unwrap(), [7, 8, 9, 10]);
+
         let bytes = handle.ir().module().to_bytes().unwrap();
         let uploaded = runtime.register_bytes(add, &bytes).unwrap();
+
         device
             .launch(
                 &uploaded,
@@ -77,6 +82,7 @@ fn vulkan_executes_embedded_and_uploaded_kernels() {
             )
             .unwrap();
         assert_eq!(device.read(&buffer).unwrap(), [8, 9, 10, 11]);
+
         device
             .launch(
                 &runtime.kernel(loop_kernel).unwrap(),
@@ -87,6 +93,7 @@ fn vulkan_executes_embedded_and_uploaded_kernels() {
             )
             .unwrap();
         assert_eq!(device.read(&buffer).unwrap(), [5; 4]);
+
         device
             .launch(
                 &runtime.kernel(helpers::transform).unwrap(),
@@ -97,6 +104,7 @@ fn vulkan_executes_embedded_and_uploaded_kernels() {
             )
             .unwrap();
         assert_eq!(device.read(&buffer).unwrap(), [8; 4]);
+
         device
             .launch(
                 &runtime.kernel(helpers::loop_calls).unwrap(),
@@ -107,6 +115,7 @@ fn vulkan_executes_embedded_and_uploaded_kernels() {
             )
             .unwrap();
         assert_eq!(device.read(&buffer).unwrap(), [13; 4]);
+
         let reverse = device.buffer_from_slice(&[1u32, 2, 3, 4]).unwrap();
         device
             .launch(
@@ -118,9 +127,11 @@ fn vulkan_executes_embedded_and_uploaded_kernels() {
             )
             .unwrap();
         assert_eq!(device.read_typed::<u32>(&reverse).unwrap(), [4, 3, 2, 1]);
+
         let booleans = device
             .buffer_from_slice(&[true, false, true, false])
             .unwrap();
+
         device
             .launch(
                 &runtime.kernel(bool_not).unwrap(),
@@ -134,6 +145,7 @@ fn vulkan_executes_embedded_and_uploaded_kernels() {
             device.read_typed::<bool>(&booleans).unwrap(),
             [false, true, false, true]
         );
+
         let floats = device.buffer_from_slice(&[0.0f32, 1.0, 2.0, 3.0]).unwrap();
         device
             .launch(
@@ -183,8 +195,10 @@ fn generated_spirv_passes_vulkan_validation() {
         io::Write,
         process::{Command, Stdio},
     };
+
     let runtime = Runtime::new().unwrap();
-    for (definition, tuning) in [
+
+    for (definition, constant_values) in [
         (add, vec![]),
         (loop_kernel, vec![]),
         (helpers::transform, vec![]),
@@ -195,8 +209,9 @@ fn generated_spirv_passes_vulkan_validation() {
     ] {
         let handle = runtime.kernel(definition).unwrap();
         let module = handle.ir();
-        let specialized = module.specialize_kernel(handle.index(), &tuning).unwrap();
+        let specialized = module.specialize_kernel(handle.index(), &constant_values).unwrap();
         let words = mimir_codegen_spirv::compile(module, &specialized, [4, 1, 1]).unwrap();
+
         let mut child = match Command::new("spirv-val")
             .args(["--target-env", "vulkan1.1", "-"])
             .stdin(Stdio::piped())
@@ -207,11 +222,14 @@ fn generated_spirv_passes_vulkan_validation() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
             Err(e) => panic!("{e}"),
         };
+
         let mut stdin = child.stdin.take().unwrap();
         for word in words {
             stdin.write_all(&word.to_le_bytes()).unwrap();
         }
+
         drop(stdin);
+
         let result = child.wait_with_output().unwrap();
         assert!(
             result.status.success(),
@@ -224,12 +242,12 @@ fn generated_spirv_passes_vulkan_validation() {
 #[mimir::mimir_module]
 mod helpers {
     #[device]
-    fn twice(x: u32) -> u32 {
+    fn twice(x: usize) -> usize {
         return x * 2;
     }
 
     #[device]
-    fn choose(x: u32) -> u32 {
+    fn choose(x: usize) -> usize {
         if x < 2 {
             return twice(x);
         } else {
@@ -238,38 +256,43 @@ mod helpers {
     }
 
     #[kernel]
-    pub fn loop_calls(values: &mut [u32]) {
-        let mut sum: u32 = 0;
-        for j in 0u32..4u32 {
+    pub fn loop_calls(values: &mut [usize]) {
+        let mut sum: usize = 0;
+        for j in 0usize..4usize {
             sum = sum + choose(j);
         }
         values[global_id.x] = sum;
     }
     #[kernel]
-    pub fn transform(values: &mut [u32]) {
-        let i: u32 = global_id.x;
+    pub fn transform(values: &mut [usize]) {
+        let i: usize = global_id.x;
         values[i] = choose(values[i]);
     }
 }
 
 #[mimir_global]
-fn reverse_group<const N: u32>(values: &mut [u32]) {
+fn reverse_group<const N: usize>(values: &mut [usize]) {
     #[shared]
-    let mut scratch = [0u32; N];
-    let i: u32 = thread_idx.x;
+    let mut scratch = [0usize; N];
+
+    let i: usize = thread_idx.x;
     scratch[i] = values[i];
+
     syncthreads();
-    values[i] = scratch[N - 1u32 - i];
+
+    values[i] = scratch[N - 1usize - i];
 }
 
 #[mimir_global]
 fn bool_not(values: &mut [bool]) {
-    let i: u32 = global_id.x;
+    let i: usize = global_id.x;
+
     values[i] = !values[i];
 }
 
 #[mimir_global]
 fn float_math(values: &mut [f32]) {
-    let i: u32 = global_id.x;
+    let i: usize = global_id.x;
+
     values[i] = sin(values[i]) + 1.0;
 }

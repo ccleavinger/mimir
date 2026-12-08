@@ -11,6 +11,12 @@ vulkan = ["mimir/vulkan"]
 cuda = ["mimir/cuda"]
 
 [dependencies]
-rand = "0.9.1"
+clap = { version = "4.6", features = ["derive"] }
+console = "0.16"
+rand = "0.10"
 
 mimir = { path = "../../crates/mimir", default-features = false }
+
+[dev-dependencies]
+mimir-codegen-spirv = { path = "../../crates/mimir-codegen-spirv" }
+mimir-codegen-ptx = { path = "../../crates/mimir-codegen-ptx" }

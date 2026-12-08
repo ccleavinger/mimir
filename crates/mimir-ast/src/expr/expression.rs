@@ -5,6 +5,10 @@ use crate::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MimirExpr {
+    TileLoad {
+        view: LocalId,
+        index: Box<[RichMimirExpr; 2]>,
+    },
     Call {
         function: u32,
         arguments: Vec<RichMimirExpr>,

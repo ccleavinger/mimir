@@ -123,7 +123,7 @@ impl Emitter<'_> {
         let angle = self.select(&invert, &inverse, &angle);
         self.sign(&angle, x)
     }
-    pub(super) fn atan2(&mut self, y: &str, x: &str) -> String {
+    pub(crate) fn atan2(&mut self, y: &str, x: &str) -> String {
         let ax = self.abs(x);
         let ay = self.abs(y);
         let high = self.pred("gt", &ay, &ax);
@@ -144,7 +144,7 @@ impl Emitter<'_> {
         let nan = self.pred("nan", x, y);
         self.select(&nan, &float(f32::NAN), &angle)
     }
-    pub(super) fn unary_math(&mut self, op: UnaryIntrinsic, x: &str) -> String {
+    pub(crate) fn unary_math(&mut self, op: UnaryIntrinsic, x: &str) -> String {
         use UnaryIntrinsic::*;
         match op {
             Sin => self.f("sin.approx.f32", &[x]),
@@ -251,7 +251,7 @@ impl Emitter<'_> {
             }
         }
     }
-    pub(super) fn pow(&mut self, x: &str, y: &str) -> String {
+    pub(crate) fn pow(&mut self, x: &str, y: &str) -> String {
         let abs = self.abs(x);
         let ay = self.abs(y);
         let log = self.log(&abs);
@@ -298,7 +298,7 @@ impl Emitter<'_> {
         let identity = self.calc("or.pred", "pred", &[&x_one, &y_zero]);
         self.select(&identity, &float(1.0), &result)
     }
-    pub(super) fn remainder(&mut self, a: &str, b: &str) -> String {
+    pub(crate) fn remainder(&mut self, a: &str, b: &str) -> String {
         // Binary long division avoids overflowing a/b or losing the fractional
         // quotient when its magnitude exceeds f32's integer precision.
         let x = self.abs(a);

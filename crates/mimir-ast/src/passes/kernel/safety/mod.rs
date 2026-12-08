@@ -1,4 +1,6 @@
 //! Type, scope and mutability checks implemented as a kernel AST pass.
+use mimir_ir::flat::{CapabilityKind, MatrixRole};
+
 use crate::{
     AssignTarget, ConstExpr, Intrinsic, IntrinsicReport, KernelAstPass, KernelParamTy, Literal,
     MimirBinOp, MimirExpr, MimirKernelAst, MimirKernelBlock, MimirKernelStmt, MimirUnOp,
@@ -17,6 +19,9 @@ fn error(span: Span, message: &str) -> ValidationError {
 type Check<T> = Result<T, ValidationError>;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ty {
+    Capability(CapabilityKind),
+    Tile(PrimitiveTy),
+    RegTile(PrimitiveTy, MatrixRole),
     Scalar(PrimitiveTy),
     Array(PrimitiveTy),
 }
@@ -101,6 +106,236 @@ impl KernelAstPass for ValidityPass {
     fn stmt(&mut self, s: &mut RichKernelStmt) -> Check<()> {
         let span = &s.span;
         match &mut s.stmt {
+            MimirKernelStmt::Capability {
+                capability,
+                witness,
+                capable,
+                fallback,
+            } => {
+                let outer = self.vars.clone();
+                self.bind(
+                    witness.id,
+                    Ty::Capability(*capability),
+                    Mutability::Constant,
+                    &witness.span,
+                )?;
+                self.block(capable)?;
+                self.vars = outer;
+                self.block(fallback)?;
+            }
+            MimirKernelStmt::CapabilityAlias {
+                binding,
+                capability,
+                source,
+            } => {
+                require(
+                    self.lookup(*source, span)?.0 == Ty::Capability(*capability),
+                    span,
+                    "expected matching capability witness",
+                )?;
+                self.bind(
+                    binding.id,
+                    Ty::Capability(*capability),
+                    Mutability::Constant,
+                    &binding.span,
+                )?;
+            }
+            MimirKernelStmt::RequireCapability {
+                capability,
+                witness,
+            } => require(
+                self.lookup(*witness, span)?.0 == Ty::Capability(*capability),
+                span,
+                "expected matching capability witness",
+            )?,
+            MimirKernelStmt::CompileError(_) => {}
+            MimirKernelStmt::RegTile {
+                binding,
+                declaration,
+                element,
+                role,
+                value,
+            } => {
+                use crate::RegTileExpr::*;
+                use mimir_ir::flat::MatrixRole::*;
+                match value {
+                    Fill { shape, value } => {
+                        for e in shape {
+                            require(
+                                self.expr(e)? == PrimitiveTy::Uint32,
+                                span,
+                                "register tile shape must be u32",
+                            )?;
+                        }
+                        require(
+                            *role == Accumulator
+                                && *element == PrimitiveTy::Float32
+                                && self.expr(value)? == *element,
+                            span,
+                            "fill requires f32 accumulator",
+                        )?;
+                    }
+                    Load { shape, view } => {
+                        for e in shape {
+                            require(
+                                self.expr(e)? == PrimitiveTy::Uint32,
+                                span,
+                                "register tile shape must be u32",
+                            )?;
+                        }
+                        require(
+                            self.lookup(*view, span)?.0 == Ty::Tile(*element),
+                            span,
+                            "matrix load element mismatch",
+                        )?;
+                    }
+                    MulAdd { a, b, accumulator } => {
+                        let ta = self.lookup(*a, span)?.0;
+                        let tb = self.lookup(*b, span)?.0;
+                        require(
+                            matches!((ta,tb),(Ty::RegTile(a,MatrixA),Ty::RegTile(b,MatrixB)) if a==b),
+                            span,
+                            "matrix multiply requires matching A and B tiles",
+                        )?;
+                        require(
+                            self.lookup(*accumulator, span)?.0
+                                == Ty::RegTile(PrimitiveTy::Float32, Accumulator)
+                                && *role == Accumulator
+                                && *element == PrimitiveTy::Float32,
+                            span,
+                            "matrix multiply requires f32 accumulator",
+                        )?;
+                    }
+                    Alias(source) => require(
+                        self.lookup(*source, span)?.0 == Ty::RegTile(*element, *role),
+                        span,
+                        "register alias type mismatch",
+                    )?,
+                }
+                let ty = Ty::RegTile(*element, *role);
+                if let Some(mutability) = declaration {
+                    self.bind(binding.id, ty, *mutability, &binding.span)?;
+                } else {
+                    require(
+                        self.lookup(binding.id, span)? == (ty, Mutability::Mutable),
+                        span,
+                        "matrix assignment requires a matching mutable tile binding",
+                    )?;
+                }
+            }
+            MimirKernelStmt::MatStore { tile, view } => {
+                let (t, _) = self.lookup(*tile, span)?;
+                let (v, access) = self.lookup(*view, span)?;
+                require(
+                    matches!(
+                        t,
+                        Ty::RegTile(
+                            PrimitiveTy::Float32,
+                            mimir_ir::flat::MatrixRole::Accumulator
+                        )
+                    ) && v == Ty::Tile(PrimitiveTy::Float32)
+                        && access == Mutability::Mutable,
+                    span,
+                    "matrix store requires accumulator and writable matching view",
+                )?;
+            }
+            MimirKernelStmt::MemTile {
+                binding,
+                element,
+                access,
+                view,
+            } => {
+                use crate::MemTileExpr;
+                let (source, is_buffer) = match view {
+                    MemTileExpr::FromBuffer {
+                        buffer,
+                        shape,
+                        strides,
+                        ..
+                    } => {
+                        for e in shape.iter_mut().chain(strides) {
+                            require(
+                                self.expr(e)? == PrimitiveTy::Uint32,
+                                &e.span,
+                                "tile metadata must be u32",
+                            )?;
+                        }
+                        (*buffer, true)
+                    }
+                    MemTileExpr::Slice {
+                        view,
+                        origin,
+                        shape,
+                    } => {
+                        for e in origin.iter_mut().chain(shape) {
+                            require(
+                                self.expr(e)? == PrimitiveTy::Uint32,
+                                &e.span,
+                                "tile metadata must be u32",
+                            )?;
+                        }
+                        (*view, false)
+                    }
+                    MemTileExpr::Transpose { view } => (*view, false),
+                };
+                let (actual, permissions) = self.lookup(source, span)?;
+                require(
+                    actual
+                        == if is_buffer {
+                            Ty::Array(*element)
+                        } else {
+                            Ty::Tile(*element)
+                        },
+                    span,
+                    "invalid tile source",
+                )?;
+                require(
+                    *access != Mutability::Mutable || permissions == Mutability::Mutable,
+                    span,
+                    "cannot promote tile permissions",
+                )?;
+                self.bind(binding.id, Ty::Tile(*element), *access, &binding.span)?;
+            }
+            MimirKernelStmt::TileCopy {
+                source,
+                destination,
+            } => {
+                let (source_ty, _) = self.lookup(*source, span)?;
+                let (destination_ty, access) = self.lookup(*destination, span)?;
+                require(
+                    matches!((source_ty, destination_ty), (Ty::Tile(a), Ty::Tile(b)) if a == b),
+                    span,
+                    "tile copy requires matching element types",
+                )?;
+                require(
+                    access == Mutability::Mutable,
+                    span,
+                    "tile copy requires a writable destination",
+                )?;
+            }
+            MimirKernelStmt::TileStore { view, index, value } => {
+                let (ty, access) = self.lookup(*view, span)?;
+                let Ty::Tile(element) = ty else {
+                    return Err(error(span.clone(), "expected memory tile"));
+                };
+                require(
+                    access == Mutability::Mutable,
+                    span,
+                    "cannot write through a read-only tile",
+                )?;
+                for e in index {
+                    require(
+                        self.expr(e)? == PrimitiveTy::Uint32,
+                        &e.span,
+                        "tile coordinates must be u32",
+                    )?;
+                }
+                require(
+                    self.expr(value)? == element,
+                    &value.span,
+                    "tile store element mismatch",
+                )?;
+            }
             MimirKernelStmt::Let {
                 binding,
                 ty,
@@ -236,6 +471,20 @@ impl KernelAstPass for ValidityPass {
     fn expr(&mut self, e: &mut RichMimirExpr) -> Check<PrimitiveTy> {
         let span = &e.span;
         match &mut e.expr {
+            MimirExpr::TileLoad { view, index } => {
+                let (ty, _) = self.lookup(*view, span)?;
+                let Ty::Tile(element) = ty else {
+                    return Err(error(span.clone(), "expected memory tile"));
+                };
+                for e in index.iter_mut() {
+                    require(
+                        self.expr(e)? == PrimitiveTy::Uint32,
+                        &e.span,
+                        "tile coordinates must be u32",
+                    )?;
+                }
+                Ok(element)
+            }
             MimirExpr::Call {
                 arguments,
                 parameters,
@@ -376,7 +625,7 @@ fn unary(op: &MimirUnOp, ty: PrimitiveTy, span: &Span) -> Check<PrimitiveTy> {
     require(
         match op {
             MimirUnOp::Not => ty == PrimitiveTy::Bool,
-            MimirUnOp::Neg => matches!(ty, PrimitiveTy::Int32 | PrimitiveTy::Float32),
+            MimirUnOp::Neg => ty == PrimitiveTy::Int32 || ty.is_float(),
         },
         span,
         "invalid unary operand",

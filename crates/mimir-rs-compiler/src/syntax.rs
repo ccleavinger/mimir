@@ -41,6 +41,13 @@ pub enum Expression {
 }
 #[derive(Clone, Debug)]
 pub enum Statement {
+    Capability {
+        engine: String,
+        instruction: String,
+        binding: String,
+        capable: Block,
+        fallback: Block,
+    },
     Let {
         shared: bool,
         mutable: bool,
@@ -121,6 +128,53 @@ fn grammar<'a>() -> impl Parser<'a, &'a [Token], Block, extra::Err<Rich<'a, Toke
         let shared = symbol('#')
             .ignore_then(word("shared").delimited_by(symbol('['), symbol(']')))
             .or_not();
+        let separator = symbol(':').then(symbol(':'));
+        // rustfmt removes redundant arm braces around a nested match.
+        let arm_body = block.clone().or(stmt
+            .clone()
+            .filter(|s: &Stmt| matches!(s.kind, Statement::Capability { .. }))
+            .map(|s| vec![s]));
+        let capable_arm = word("Capability")
+            .ignore_then(separator.clone())
+            .ignore_then(word("Capable"))
+            .ignore_then(ident.delimited_by(symbol('('), symbol(')')))
+            .then_ignore(symbol('=').then(symbol('>')))
+            .then(arm_body.clone());
+        let fallback_arm = word("Capability")
+            .ignore_then(separator.clone())
+            .ignore_then(word("Fallback"))
+            .ignore_then(symbol('=').then(symbol('>')))
+            .ignore_then(arm_body);
+        let arms = capable_arm
+            .clone()
+            .then_ignore(symbol(',').or_not())
+            .then(fallback_arm.clone())
+            .then_ignore(symbol(',').or_not())
+            .or(fallback_arm
+                .then_ignore(symbol(',').or_not())
+                .then(capable_arm)
+                .then_ignore(symbol(',').or_not())
+                .map(|(fallback, capable)| (capable, fallback)))
+            .delimited_by(symbol('{'), symbol('}'));
+        let capability = word("match")
+            .ignore_then(ident)
+            .then_ignore(symbol('.'))
+            .then_ignore(word("capability"))
+            .then_ignore(separator)
+            .then_ignore(symbol('<'))
+            .then(ident)
+            .then_ignore(symbol('>'))
+            .then_ignore(symbol('(').then(symbol(')')))
+            .then(arms)
+            .map(
+                |((engine, instruction), ((binding, capable), fallback))| Statement::Capability {
+                    engine,
+                    instruction,
+                    binding,
+                    capable,
+                    fallback,
+                },
+            );
         let declaration = shared
             .then_ignore(word("let"))
             .then(word("mut").or_not())
@@ -176,6 +230,7 @@ fn grammar<'a>() -> impl Parser<'a, &'a [Token], Block, extra::Err<Rich<'a, Toke
             })
             .boxed();
         choice((
+            capability.then_ignore(symbol(';').or_not()),
             declaration,
             returning,
             conditional.then_ignore(symbol(';').or_not()),

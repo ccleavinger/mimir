@@ -1,4 +1,3 @@
-#![doc = include_str!("../README.md")]
 use mimir_runtime_core::{Backend, DeviceBackend, ExecutionResult};
 use std::sync::Arc;
 

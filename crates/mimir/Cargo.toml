@@ -16,4 +16,7 @@ vulkan = ["mimir-runtime/vulkan"]
 cuda = ["mimir-runtime/cuda"]
 
 [dev-dependencies]
+mimir-runtime-core = { path = "../mimir-runtime-core" }
+mimir-codegen-ptx = { path = "../mimir-codegen-ptx" }
 mimir-codegen-spirv = { path = "../mimir-codegen-spirv" }
+rspirv.workspace = true

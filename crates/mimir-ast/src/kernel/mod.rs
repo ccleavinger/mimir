@@ -3,7 +3,9 @@ use crate::{Span, util::LocalId};
 mod stmt;
 mod ty;
 
-pub use stmt::{AssignTarget, MimirKernelBlock, MimirKernelStmt, RichKernelStmt};
+pub use stmt::{
+    AssignTarget, MemTileExpr, MimirKernelBlock, MimirKernelStmt, RegTileExpr, RichKernelStmt,
+};
 pub use ty::KernelParamTy;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

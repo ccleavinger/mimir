@@ -33,18 +33,22 @@ impl ValidatedModule {
 impl Module {
     pub fn validate(self) -> Check<ValidatedModule> {
         let functions: BTreeMap<_, _> = self.functions.iter().map(|f| (f.id, f)).collect();
+
         ensure(
             functions.len() == self.functions.len(),
             "duplicate function ID",
         )?;
+
         for (i, k) in self.kernels.iter().enumerate() {
             validate_routine(&k.routine, None, true, &functions)
                 .map_err(|e| ValidationError(format!("kernel {i}: {e}")))?;
         }
+
         for f in &self.functions {
             validate_routine(&f.routine, f.returns, false, &functions)
                 .map_err(|e| ValidationError(format!("function {:?}: {e}", f.id)))?;
         }
+
         fn visit(
             id: FunctionId,
             functions: &BTreeMap<FunctionId, &DeviceFunction>,
@@ -66,10 +70,12 @@ impl Module {
             done.insert(id);
             Ok(())
         }
+
         let mut done = BTreeSet::new();
         for id in functions.keys() {
             visit(*id, &functions, &mut BTreeSet::new(), &mut done)?;
         }
+
         Ok(ValidatedModule { module: self })
     }
 }
@@ -77,20 +83,21 @@ impl Module {
 /// Returns derived definitions in dependency order, independent of table order.
 pub(crate) fn constant_order(h: &Header) -> Check<Vec<usize>> {
     let inputs: BTreeSet<_> = h.constants.iter().copied().collect();
-    ensure(
-        inputs.len() == h.constants.len(),
-        "duplicate tuning constant ID",
-    )?;
+
+    ensure(inputs.len() == h.constants.len(), "duplicate constant ID")?;
+
     let defs: BTreeMap<_, _> = h
         .derived_constants
         .iter()
         .enumerate()
         .map(|(i, d)| (d.id, i))
         .collect();
+
     ensure(
         defs.len() == h.derived_constants.len() && defs.keys().all(|id| !inputs.contains(id)),
         "duplicate constant ID",
     )?;
+
     fn visit(
         i: usize,
         h: &Header,
@@ -103,7 +110,9 @@ pub(crate) fn constant_order(h: &Header) -> Check<Vec<usize>> {
             return Ok(());
         }
         ensure(state[i] != 1, "constant dependency cycle")?;
+
         state[i] = 1;
+
         let d = &h.derived_constants[i];
         for a in [d.lhs, d.rhs] {
             if let ConstantOperand::Constant(id) = a {
@@ -125,6 +134,7 @@ pub(crate) fn constant_order(h: &Header) -> Check<Vec<usize>> {
         order.push(i);
         Ok(())
     }
+
     let mut order = vec![];
     let mut state = vec![0; h.derived_constants.len()];
     for i in 0..state.len() {
@@ -140,6 +150,7 @@ struct Context<'a> {
     storage: BTreeMap<StorageId, Type>,
     functions: &'a BTreeMap<FunctionId, &'a DeviceFunction>,
 }
+
 impl Context<'_> {
     fn operand(&self, a: Operand) -> Check<Type> {
         let ty = match a {
@@ -154,12 +165,14 @@ impl Context<'_> {
         };
         ty.ok_or_else(|| ValidationError(format!("undeclared operand {a:?}")))
     }
+
     fn scalar(&self, a: Operand) -> Check<ScalarType> {
         match self.operand(a)? {
             Type::Scalar(t) => Ok(t),
             _ => Err(ValidationError("expected scalar operand".into())),
         }
     }
+
     fn constant(&self, a: ConstantOperand) -> Check<()> {
         ensure(
             match a {
@@ -169,8 +182,10 @@ impl Context<'_> {
             "unknown constant ID",
         )
     }
+
     fn indexed(&self, buffer: Operand, index: Operand, write: bool) -> Check<ScalarType> {
         ensure(self.scalar(index)?.is_integer(), "index must be integer")?;
+
         match self.operand(buffer)? {
             Type::Buffer {
                 element, access, ..
@@ -188,9 +203,166 @@ impl Context<'_> {
             _ => Err(ValidationError("expected buffer reference".into())),
         }
     }
+
+    fn tile(&self, view: Operand, index: &[Operand; 2], write: bool) -> Check<ScalarType> {
+        for i in index {
+            ensure(
+                self.scalar(*i)? == ScalarType::U32,
+                "tile coordinates must be u32",
+            )?;
+        }
+        let Type::MemTile {
+            element, access, ..
+        } = self.operand(view)?
+        else {
+            return Err(ValidationError("expected memory tile".into()));
+        };
+        ensure(
+            if write {
+                access.can_write()
+            } else {
+                access.can_read()
+            },
+            "tile access violates permissions",
+        )?;
+        Ok(element)
+    }
     fn value_op(&self, op: &ValueOp) -> Check<Type> {
         use ScalarType::*;
         let ty = match op {
+            ValueOp::MatFill { shape, value } => {
+                for d in shape {
+                    ensure(self.scalar(*d)? == U32, "matrix shape must be u32")?;
+                }
+                ensure(self.scalar(*value)? == F32, "matrix fill requires f32")?;
+                return Ok(Type::RegTile {
+                    element: F32,
+                    role: MatrixRole::Accumulator,
+                });
+            }
+            ValueOp::MatLoad { role, shape, view } => {
+                for d in shape {
+                    ensure(self.scalar(*d)? == U32, "matrix shape must be u32")?;
+                }
+                let Type::MemTile {
+                    element, access, ..
+                } = self.operand(*view)?
+                else {
+                    return Err(ValidationError("matrix load requires memory view".into()));
+                };
+                ensure(
+                    access.can_read()
+                        && element.is_float()
+                        && (*role != MatrixRole::Accumulator || element == F32),
+                    "invalid matrix load type or permissions",
+                )?;
+                return Ok(Type::RegTile {
+                    element,
+                    role: *role,
+                });
+            }
+            ValueOp::MatMulAdd { a, b, accumulator } => {
+                let Type::RegTile {
+                    element,
+                    role: MatrixRole::MatrixA,
+                } = self.operand(*a)?
+                else {
+                    return Err(ValidationError("matrix multiply requires A tile".into()));
+                };
+                ensure(
+                    element.is_float()
+                        && self.operand(*b)?
+                            == Type::RegTile {
+                                element,
+                                role: MatrixRole::MatrixB,
+                            },
+                    "matrix multiply requires matching A/B types",
+                )?;
+                ensure(
+                    self.operand(*accumulator)?
+                        == Type::RegTile {
+                            element: F32,
+                            role: MatrixRole::Accumulator,
+                        },
+                    "matrix multiply requires f32 accumulator",
+                )?;
+                return self.operand(*accumulator);
+            }
+            ValueOp::MemTile {
+                buffer,
+                shape,
+                strides,
+                access: requested,
+                layout,
+            } => {
+                for a in shape.iter().chain(strides) {
+                    ensure(self.scalar(*a)? == U32, "tile metadata must be u32")?;
+                }
+                let Type::Buffer {
+                    element,
+                    space,
+                    access,
+                } = self.operand(*buffer)?
+                else {
+                    return Err(ValidationError(
+                        "tile construction requires a buffer".into(),
+                    ));
+                };
+                ensure(
+                    access.permits(*requested),
+                    "tile cannot promote buffer permissions",
+                )?;
+                ensure(
+                    match layout {
+                        TileLayout::RowMajor => {
+                            strides[0] == shape[1]
+                                && strides[1] == Operand::Literal(Literal::U32(1))
+                        }
+                        TileLayout::ColMajor => {
+                            strides[1] == shape[0]
+                                && strides[0] == Operand::Literal(Literal::U32(1))
+                        }
+                        TileLayout::Strided => true,
+                    },
+                    "tile layout and strides disagree",
+                )?;
+                return Ok(Type::MemTile {
+                    element,
+                    space,
+                    access: *requested,
+                });
+            }
+            ValueOp::TileSlice {
+                view,
+                origin,
+                shape,
+            } => {
+                for a in origin.iter().chain(shape) {
+                    ensure(self.scalar(*a)? == U32, "tile metadata must be u32")?;
+                }
+                ensure(
+                    matches!(self.operand(*view)?, Type::MemTile { .. }),
+                    "tile slice requires a memory tile",
+                )?;
+                return self.operand(*view);
+            }
+            ValueOp::TileTranspose { view } => {
+                ensure(
+                    matches!(self.operand(*view)?, Type::MemTile { .. }),
+                    "tile transpose requires a memory tile",
+                )?;
+                return self.operand(*view);
+            }
+            ValueOp::TileLoad { view, index } => self.tile(*view, index, false)?,
+            ValueOp::SubgroupShuffle { value, index } => {
+                ensure(
+                    self.scalar(*index)? == U32,
+                    "subgroup shuffle lane must be u32",
+                )?;
+                let t = self.scalar(*value)?;
+                ensure(t.is_numeric(), "subgroup shuffle requires numeric scalar")?;
+                t
+            }
             ValueOp::Copy(a) => return self.operand(*a),
             ValueOp::Binary { op, lhs, rhs } => {
                 let l = self.scalar(*lhs)?;
@@ -216,7 +388,7 @@ impl Context<'_> {
                 ensure(
                     match op {
                         UnaryOp::Not => t == Bool,
-                        UnaryOp::Neg => matches!(t, I32 | F32),
+                        UnaryOp::Neg => matches!(t, I32 | F32 | F16 | BF16),
                     },
                     "invalid unary operand",
                 )?;
@@ -246,6 +418,7 @@ impl Context<'_> {
         };
         Ok(Type::Scalar(ty))
     }
+
     fn intrinsic(&self, args: &[Operand], numeric: bool) -> Check<ScalarType> {
         let first = self.scalar(args[0])?;
         ensure(
@@ -262,6 +435,7 @@ impl Context<'_> {
         Ok(first)
     }
 }
+
 fn compatible(actual: Type, expected: Type) -> bool {
     match (actual, expected) {
         (
@@ -279,6 +453,7 @@ fn compatible(actual: Type, expected: Type) -> bool {
         _ => actual == expected,
     }
 }
+
 fn validate_routine<'a>(
     r: &Routine,
     returns: Option<ScalarType>,
@@ -299,7 +474,16 @@ fn validate_routine<'a>(
         storage: BTreeMap::new(),
         functions,
     };
+
     for p in &r.header.parameters {
+        ensure(
+            !matches!(p.ty, Type::Capability(_)),
+            "capability witnesses cannot be function parameters",
+        )?;
+        ensure(
+            !matches!(p.ty, Type::MemTile { .. } | Type::RegTile { .. }),
+            "memory tiles are local views, not ABI parameters",
+        )?;
         if kernel {
             ensure(
                 !matches!(
@@ -317,6 +501,7 @@ fn validate_routine<'a>(
             "duplicate parameter ID",
         )?;
     }
+
     for v in &r.header.variables {
         match *v {
             Variable::Value { id, ty } => {
@@ -349,21 +534,29 @@ fn validate_routine<'a>(
             }
         }
     }
+
     let blocks: BTreeMap<_, _> = r.body.blocks.iter().map(|b| (b.id, b)).collect();
+
     ensure(blocks.len() == r.body.blocks.len(), "duplicate block ID")?;
     ensure(blocks.contains_key(&r.body.entry), "missing entry block")?;
     ensure(
         blocks[&r.body.entry].arguments.is_empty(),
         "entry block cannot have arguments",
     )?;
+
     let mut defs = BTreeMap::new();
     for b in &r.body.blocks {
         for &id in &b.arguments {
+            ensure(
+                !matches!(ctx.values.get(&id), Some(Type::MemTile { .. })),
+                "memory tiles cannot be block arguments",
+            )?;
             ensure(
                 defs.insert(id, (b.id, 0usize)).is_none(),
                 "multiple SSA definitions",
             )?;
         }
+
         for (i, inst) in b.instructions.iter().enumerate() {
             if let Some(id) = inst.result() {
                 ensure(
@@ -373,10 +566,12 @@ fn validate_routine<'a>(
             }
         }
     }
+
     ensure(
         defs.len() == ctx.values.len() && defs.keys().all(|id| ctx.values.contains_key(id)),
         "SSA declarations and definitions differ",
     )?;
+
     let mut predecessors: BTreeMap<_, BTreeSet<_>> =
         blocks.keys().map(|id| (*id, BTreeSet::new())).collect();
     for b in &r.body.blocks {
@@ -385,15 +580,58 @@ fn validate_routine<'a>(
                 .get(&e.target)
                 .ok_or_else(|| ValidationError("unknown branch target".into()))?;
             predecessors.get_mut(&e.target).unwrap().insert(b.id);
+            let implicit = if let Terminator::SwitchCap {
+                capability,
+                capable,
+                fallback,
+            } = &b.terminator
+            {
+                ensure(
+                    capable.target != fallback.target,
+                    "capability switch successors must differ",
+                )?;
+                ensure(
+                    matches!(b.merge, Some(Merge::Selection { .. })),
+                    "capability switch requires a selection merge",
+                )?;
+                if std::ptr::eq(e, capable) {
+                    ensure(
+                        target.arguments.first().is_some_and(|id| {
+                            ctx.values.get(id) == Some(&Type::Capability(*capability))
+                        }),
+                        "capable edge must introduce its matching witness",
+                    )?;
+                    1
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
             ensure(
-                e.arguments.len() == target.arguments.len(),
+                e.arguments.len() + implicit == target.arguments.len(),
                 "block argument count mismatch",
             )?;
-            for (&a, &v) in e.arguments.iter().zip(&target.arguments) {
+            for (&a, &v) in e
+                .arguments
+                .iter()
+                .zip(target.arguments.iter().skip(implicit))
+            {
+                ensure(
+                    !matches!(ctx.values[&v], Type::Capability(_)),
+                    "witness block arguments may only originate on capable edges",
+                )?;
                 ensure(
                     ctx.operand(a)? == ctx.values[&v],
                     "block argument type mismatch",
                 )?;
+            }
+        }
+    }
+    for b in &r.body.blocks {
+        for (position, id) in b.arguments.iter().enumerate() {
+            if let Some(Type::Capability(kind)) = ctx.values.get(id) {
+                ensure(position == 0 && predecessors[&b.id].len() == 1 && predecessors[&b.id].iter().all(|from| matches!(&blocks[from].terminator, Terminator::SwitchCap { capability, capable, .. } if capability == kind && capable.target == b.id)), "invalid capability witness provenance")?;
             }
         }
     }
@@ -482,7 +720,98 @@ fn validate_routine<'a>(
             for a in inst.operands() {
                 check_use(a, b.id, i + 1)?;
             }
+            for operand in inst.operands() {
+                if matches!(ctx.operand(operand)?, Type::RegTile { .. }) {
+                    ensure(
+                        matches!(
+                            inst,
+                            Instruction::MatStore { .. }
+                                | Instruction::Value {
+                                    op: ValueOp::Copy(_) | ValueOp::MatMulAdd { .. },
+                                    ..
+                                }
+                        ),
+                        "register tiles cannot escape through calls or scalar memory",
+                    )?;
+                }
+                if matches!(ctx.operand(operand)?, Type::Capability(_)) {
+                    ensure(
+                        matches!(
+                            inst,
+                            Instruction::RequireCapability { .. }
+                                | Instruction::Value {
+                                    op: ValueOp::Copy(_),
+                                    ..
+                                }
+                        ),
+                        "capability witnesses cannot escape through instructions or calls",
+                    )?;
+                }
+            }
             match inst {
+                Instruction::MatStore { tile, view } => {
+                    let Type::RegTile {
+                        element,
+                        role: MatrixRole::Accumulator,
+                    } = ctx.operand(*tile)?
+                    else {
+                        return Err(ValidationError("matrix store requires accumulator".into()));
+                    };
+                    ensure(
+                        matches!(ctx.operand(*view)?,Type::MemTile {element:t,access,..} if t==element && access.can_write()),
+                        "matrix store destination type or permissions mismatch",
+                    )?;
+                }
+                Instruction::TileCopy {
+                    source,
+                    destination,
+                } => {
+                    let source_ty = ctx.operand(*source)?;
+                    let destination_ty = ctx.operand(*destination)?;
+                    let (
+                        Type::MemTile {
+                            element: a,
+                            space: AddressSpace::Global,
+                            access: sa,
+                        },
+                        Type::MemTile {
+                            element: b,
+                            space: AddressSpace::Workgroup,
+                            access: da,
+                        },
+                    ) = (source_ty, destination_ty)
+                    else {
+                        return Err(ValidationError(
+                            "tile copy requires a global source and shared destination".into(),
+                        ));
+                    };
+                    ensure(a == b, "tile copy element types must match")?;
+                    ensure(
+                        sa.can_read() && da.can_write(),
+                        "tile copy violates permissions",
+                    )?;
+                }
+                Instruction::CopyElement {
+                    source,
+                    source_index,
+                    destination,
+                    destination_index,
+                } => ensure(
+                    ctx.indexed(*source, *source_index, false)?
+                        == ctx.indexed(*destination, *destination_index, true)?,
+                    "element copy types must match",
+                )?,
+                Instruction::TileStore { view, index, value } => ensure(
+                    ctx.tile(*view, index, true)? == ctx.scalar(*value)?,
+                    "tile store element mismatch",
+                )?,
+                Instruction::RequireCapability {
+                    capability,
+                    witness,
+                } => ensure(
+                    ctx.operand(*witness)? == Type::Capability(*capability),
+                    "instruction requires a matching capability witness",
+                )?,
                 Instruction::Value { result, op } => ensure(
                     ctx.values[result] == ctx.value_op(op)?,
                     "instruction result type mismatch",
@@ -518,7 +847,7 @@ fn validate_routine<'a>(
                     }
                     ensure(
                         constants.len() == f.routine.header.constants.len(),
-                        "function tuning constant count mismatch",
+                        "function constant count mismatch",
                     )?;
                     for &c in constants {
                         ctx.constant(c)?;
@@ -583,7 +912,10 @@ fn validate_structure(
             )?;
             if matches!(m, Merge::Selection { .. }) {
                 ensure(
-                    matches!(b.terminator, Terminator::Conditional { .. }),
+                    matches!(
+                        b.terminator,
+                        Terminator::Conditional { .. } | Terminator::SwitchCap { .. }
+                    ),
                     "selection header must branch conditionally",
                 )?;
             }
@@ -632,6 +964,11 @@ fn validate_structure(
             } else if let Terminator::Conditional {
                 then_edge,
                 else_edge,
+                ..
+            }
+            | Terminator::SwitchCap {
+                capable: then_edge,
+                fallback: else_edge,
                 ..
             } = &b.terminator
             {

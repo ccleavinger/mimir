@@ -14,9 +14,11 @@ impl ValidatedKernel {
     pub(crate) fn from_function(ast: MimirKernelAst) -> Self {
         Self(ast)
     }
+
     pub fn ast(&self) -> &MimirKernelAst {
         &self.0
     }
+
     pub fn into_ast(self) -> MimirKernelAst {
         self.0
     }
@@ -42,14 +44,17 @@ pub struct MimirFunctionAst {
     pub routine: MimirKernelAst,
     pub returns: crate::PrimitiveTy,
 }
+
 #[derive(Debug, Clone)]
 pub struct ValidatedFunction(MimirFunctionAst);
+
 impl MimirFunctionAst {
     pub fn validate(mut self) -> Result<ValidatedFunction, ValidationError> {
         ValidityPass::default().function(&mut self.routine, self.returns)?;
         Ok(ValidatedFunction(self))
     }
 }
+
 impl ValidatedFunction {
     pub fn ast(&self) -> &MimirFunctionAst {
         &self.0

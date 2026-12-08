@@ -117,7 +117,7 @@ fn artifact_rejects_wrong_versions_truncation_and_trailing_data() {
 #[linkme::distributed_slice(LINKED_MODULES)]
 static LINKED: LinkedModule = LinkedModule {
     hashes: &[],
-    bytes: b"MIMIRIR\0\x01\0\0\0\0\0",
+    bytes: b"MIMIRIR\0\x07\0\0\0\0\0",
 };
 
 #[test]

@@ -28,7 +28,7 @@ pub(crate) fn variant_key(
     options: &[u8],
 ) -> VariantKey {
     VariantKey(digest(
-        b"mimir.flat.variant.v1\0",
+        b"mimir.flat.variant.v7\0",
         &bytes(&(hash, constants, target, options)),
     ))
 }
@@ -346,7 +346,7 @@ impl ValidatedModule {
             hashes.insert(
                 id,
                 SemanticHash(digest(
-                    b"mimir.flat.function.v1\0",
+                    b"mimir.flat.function.v7\0",
                     &bytes(&(f.returns, r, deps)),
                 )),
             );
@@ -375,7 +375,7 @@ impl ValidatedModule {
         let (r, deps) = canonical(&k.routine, &self.function_hashes());
 
         Ok(SemanticHash(digest(
-            b"mimir.flat.kernel.v1\0",
+            b"mimir.flat.kernel.v7\0",
             &bytes(&(r, deps)),
         )))
     }
@@ -388,6 +388,6 @@ impl ValidatedModule {
             .get(index)
             .ok_or_else(|| ValidationError("unknown kernel index".into()))?;
         let (r, deps) = canonical(&k.routine, &self.function_hashes());
-        Ok(bytes(&(1u32, r, deps)))
+        Ok(bytes(&(7u32, r, deps)))
     }
 }

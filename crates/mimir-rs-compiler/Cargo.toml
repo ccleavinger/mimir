@@ -8,7 +8,7 @@ license = "MIT or Apache-2.0"
 repository = "https://github.com/ccleavinger/mimir/tree/master/crates/mimir-rs-compiler"
 
 [dependencies]
-syn.workspace = true
+syn = { workspace = true, features = ["visit-mut"] }
 mimir-ir = { path = "../mimir-ir" }
 mimir-ast.workspace = true
 

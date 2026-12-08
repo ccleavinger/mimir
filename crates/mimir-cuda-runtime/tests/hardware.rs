@@ -334,13 +334,13 @@ fn cuda_shared_local_storage_barriers_and_device_calls() {
 
 #[test]
 fn hardware_kernels_compile_and_optionally_assemble_without_a_gpu() {
-    for (i, (kernel, tuning)) in [(vector_kernel(), vec![]), (shared_kernel(), vec![4])]
+    for (i, (kernel, constant_values)) in [(vector_kernel(), vec![]), (shared_kernel(), vec![4])]
         .into_iter()
         .enumerate()
     {
         let specialized = kernel
             .ir()
-            .specialize_kernel(kernel.index(), &tuning)
+            .specialize_kernel(kernel.index(), &constant_values)
             .unwrap();
         let ptx = mimir_codegen_ptx::compile(kernel.ir(), &specialized).unwrap();
         assert!(ptx.contains(".visible .entry mimir_kernel"));

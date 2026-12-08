@@ -6,6 +6,7 @@ pub use registry::*;
 mod discovery;
 mod execution;
 pub use execution::*;
+pub mod tuning;
 
 mod array;
 pub use array::GpuArray;

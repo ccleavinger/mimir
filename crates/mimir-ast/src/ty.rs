@@ -3,6 +3,8 @@ pub enum PrimitiveTy {
     Int32,
     Uint32,
     Float32,
+    Float16,
+    BFloat16,
     Bool,
 }
 
@@ -16,7 +18,7 @@ impl PrimitiveTy {
     }
 
     pub fn is_float(self) -> bool {
-        matches!(self, Self::Float32)
+        matches!(self, Self::Float32 | Self::Float16 | Self::BFloat16)
     }
 }
 

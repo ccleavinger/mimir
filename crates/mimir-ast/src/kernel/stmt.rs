@@ -18,6 +18,48 @@ pub type MimirKernelBlock = Vec<RichKernelStmt>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MimirKernelStmt {
+    Capability {
+        capability: mimir_ir::flat::CapabilityKind,
+        witness: Binding,
+        capable: MimirKernelBlock,
+        fallback: MimirKernelBlock,
+    },
+    CapabilityAlias {
+        binding: Binding,
+        capability: mimir_ir::flat::CapabilityKind,
+        source: LocalId,
+    },
+    RequireCapability {
+        capability: mimir_ir::flat::CapabilityKind,
+        witness: LocalId,
+    },
+    CompileError(String),
+    RegTile {
+        binding: Binding,
+        declaration: Option<Mutability>,
+        element: PrimitiveTy,
+        role: mimir_ir::flat::MatrixRole,
+        value: RegTileExpr,
+    },
+    MatStore {
+        tile: LocalId,
+        view: LocalId,
+    },
+    TileCopy {
+        source: LocalId,
+        destination: LocalId,
+    },
+    MemTile {
+        binding: Binding,
+        element: PrimitiveTy,
+        access: Mutability,
+        view: MemTileExpr,
+    },
+    TileStore {
+        view: LocalId,
+        index: [RichMimirExpr; 2],
+        value: RichMimirExpr,
+    },
     Let {
         binding: Binding,
         ty: PrimitiveTy,
@@ -52,10 +94,46 @@ pub enum MimirKernelStmt {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemTileExpr {
+    FromBuffer {
+        buffer: LocalId,
+        shape: [RichMimirExpr; 2],
+        strides: [RichMimirExpr; 2],
+        layout: mimir_ir::flat::TileLayout,
+    },
+    Slice {
+        view: LocalId,
+        origin: [RichMimirExpr; 2],
+        shape: [RichMimirExpr; 2],
+    },
+    Transpose {
+        view: LocalId,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AssignTarget {
     Var(LocalId),
     Index {
         array: LocalId,
         index: RichMimirExpr,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegTileExpr {
+    Fill {
+        shape: [RichMimirExpr; 2],
+        value: RichMimirExpr,
+    },
+    Load {
+        shape: [RichMimirExpr; 2],
+        view: LocalId,
+    },
+    MulAdd {
+        a: LocalId,
+        b: LocalId,
+        accumulator: LocalId,
+    },
+    Alias(LocalId),
 }

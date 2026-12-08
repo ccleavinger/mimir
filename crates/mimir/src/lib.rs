@@ -27,7 +27,9 @@ macro_rules! embed_ir {
 pub use mimir_macros::mimir_global;
 
 pub use mimir_runtime::{
-    Argument, Buffer, Device, DeviceLuid, ExecutionError, ExecutionResult, HardwareInfo, PciAddress,
+    Argument, Buffer, CandidateRejection, CandidateSelection, Device, DeviceLuid, ExecutionError,
+    ExecutionResult, HardwareInfo, KernelCandidate, LaunchTiming, LoweringPreference, PciAddress,
+    PreparedLaunch,
 };
 
 pub use mimir_macros::launch;
@@ -40,3 +42,29 @@ pub use mimir_runtime::{
 };
 
 pub use mimir_runtime::GpuBuffer;
+
+pub use mimir_runtime::tuning;
+pub use mimir_runtime::{BF16, F16};
+
+#[doc(hidden)]
+pub mod checking;
+#[doc(hidden)]
+pub use checking as __check;
+
+pub use mimir_runtime::{
+    FallbackDiagnostic, FallbackHandler, FallbackPolicy, FallbackReason, KernelLoweringPlan,
+    MatrixLowering,
+};
+
+pub use mimir_runtime::{BackendFailure, ExecutionErrorKind};
+
+pub use mimir_runtime::{
+    BackendCapabilities, CudaCapabilities, DeviceCapabilities, FloatControlsCapabilities,
+    FloatControlsIndependence, VulkanCapabilities,
+};
+
+pub use checking::{
+    Accumulator, Layout, MatrixA, MatrixB, MemTile, RegTile, matmul_add, tile_copy,
+};
+
+pub use checking::device;

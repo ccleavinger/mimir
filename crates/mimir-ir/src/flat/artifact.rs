@@ -2,7 +2,7 @@
 use super::Module;
 use thiserror::Error;
 
-pub const ARTIFACT_VERSION: u32 = 1;
+pub const ARTIFACT_VERSION: u32 = 7;
 const MAGIC: &[u8; 8] = b"MIMIRIR\0";
 
 #[derive(Debug, Clone, Error)]

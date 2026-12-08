@@ -1,5 +1,7 @@
-use super::*;
 use std::collections::BTreeMap;
+
+use super::*;
+
 pub(super) struct RoutineBuilder {
     pub(super) header: ir::Header,
     pub(super) blocks: Vec<ir::Block>,
@@ -20,8 +22,10 @@ impl RoutineBuilder {
             next_storage: 0,
         };
         s.block();
+
         s
     }
+
     pub(super) fn block(&mut self) -> usize {
         let i = self.blocks.len();
         self.blocks.push(ir::Block {
@@ -31,25 +35,32 @@ impl RoutineBuilder {
             merge: None,
             terminator: ir::Terminator::Unreachable,
         });
+
         i
     }
+
     pub(super) fn edge(i: usize) -> ir::Edge {
         ir::Edge {
             target: ir::BlockId(i as u32),
             arguments: vec![],
         }
     }
+
     pub(super) fn branch(&mut self, i: usize) {
         self.blocks[self.current].terminator = ir::Terminator::Branch(Self::edge(i));
     }
+
     pub(super) fn emit(&mut self, i: ir::Instruction) {
         self.blocks[self.current].instructions.push(i);
     }
+
     pub(super) fn value(&mut self, ty: ir::Type, op: ir::ValueOp) -> ir::Operand {
         let id = ir::ValueId(self.next_value);
         self.next_value += 1;
+
         self.header.variables.push(ir::Variable::Value { id, ty });
         self.emit(ir::Instruction::Value { result: id, op });
+
         ir::Operand::Value(id)
     }
     pub(super) fn storage(
@@ -59,6 +70,7 @@ impl RoutineBuilder {
         length: ir::ConstantOperand,
     ) -> ir::Operand {
         let id = ir::StorageId(self.next_storage);
+
         self.next_storage += 1;
         self.header.variables.push(ir::Variable::Storage {
             id,
@@ -66,8 +78,10 @@ impl RoutineBuilder {
             space,
             length,
         });
+
         ir::Operand::Storage(id)
     }
+
     pub(super) fn fail<T>(&self, span: &Span, message: &str) -> Result<T, LoweringError> {
         Err(LoweringError {
             span: span.clone(),

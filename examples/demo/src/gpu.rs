@@ -4,8 +4,8 @@ use serde_json::{json, Value};
 use std::time::Instant;
 
 #[mimir_global]
-fn mandelbrot(out: &mut [f32], width: i32, height: i32, limit: i32, zoom: f32) {
-    let i = (block_idx.x * block_dim.x + thread_idx.x) as i32;
+fn mandelbrot(out: &mut [f32], width: usize, height: usize, limit: usize, zoom: f32) {
+    let i = (block_idx.x * block_dim.x + thread_idx.x) as usize;
     if i < width * height {
         let cx = ((i % width) as f32 / width as f32 - 0.5) * 3.2 / zoom - 0.7436439;
         let cy = ((i / width) as f32 / height as f32 - 0.5) * 2.4 / zoom + 0.1318259;
@@ -37,22 +37,22 @@ fn mandelbrot(out: &mut [f32], width: i32, height: i32, limit: i32, zoom: f32) {
 }
 
 #[mimir_global]
-fn blur(input: &[f32], out: &mut [f32], width: i32, height: i32, radius: i32, horizontal: bool) {
-    let i = (block_idx.x * block_dim.x + thread_idx.x) as i32;
+fn blur(input: &[f32], out: &mut [f32], width: usize, height: usize, radius: i32, horizontal: bool) {
+    let i = (block_idx.x * block_dim.x + thread_idx.x) as usize;
     if i < width * height * 4 {
         let channel = i % 4;
-        let x = (i / 4) % width;
-        let y = i / 4 / width;
+        let x = ((i / 4) % width) as i32;
+        let y = (i / 4 / width) as i32;
         let mut sum = 0.0f32;
         for offset in -radius..radius + 1 {
             let mut sx = x;
             let mut sy = y;
             if horizontal {
-                sx = min(max(x + offset, 0), width - 1);
+                sx = min(max(x + offset, 0), width as i32 - 1);
             } else {
-                sy = min(max(y + offset, 0), height - 1);
+                sy = min(max(y + offset, 0), height as i32 - 1);
             }
-            sum += input[(sy * width + sx) * 4 + channel];
+            sum += input[((sy as usize) * width + (sx as usize)) * 4 + channel];
         }
         out[i] = sum / (radius * 2 + 1) as f32;
     }
@@ -62,12 +62,15 @@ pub fn run(path: &str, args: &Value) -> Result<Value, Error> {
     if path.starts_with("/api/erosion-") {
         return super::erosion::run(path, args);
     }
+
     if path.starts_with("/api/teach-") {
         return super::teach::run(path, args);
     }
+
     if path == "/api/mnist" {
         return super::mnist::predict(args);
     }
+
     if path == "/api/status" {
         let devices = mimir::default_runtime()?.devices()?;
         return Ok(
@@ -76,18 +79,20 @@ pub fn run(path: &str, args: &Value) -> Result<Value, Error> {
             "demos": ["fractal", "blur", "mnist", "teach", "erosion"]}),
         );
     }
+
     let start = Instant::now();
+
     let (width, height, pixels, detail) = if path == "/api/fractal" {
         let zoom = args["zoom"].as_f64().unwrap_or(1.0);
         if !zoom.is_finite() || !(1.0..=10000.0).contains(&zoom) {
             return Err("zoom must be 1–10000".into());
         }
-        let width = 960i32;
-        let height = 720i32;
+        let width = 960u32;
+        let height = 720u32;
         let out = GpuArray::from_slice(&vec![0.0f32; (width * height * 4) as usize])?;
         // Each invocation writes one pixel; the guard covers the rounded-up grid.
         unsafe {
-            launch!(mandelbrot<<<[(width * height) as u32 / 128,1,1],[128,1,1]>>>(&out,width,height,512,zoom as f32))?;
+            launch!(mandelbrot<<<[(width * height) as u32 / 128,1,1],[128,1,1]>>>(&out,width,height,512u32,zoom as f32))?;
         }
         (
             width,
@@ -124,12 +129,12 @@ pub fn run(path: &str, args: &Value) -> Result<Value, Error> {
         let blocks = (pixels.len() as u32).div_ceil(128);
         // Separate buffers avoid races; clamped sample coordinates are in bounds.
         unsafe {
-            launch!(blur<<<[blocks,1,1],[128,1,1]>>>(&input,&temp,width as i32,height as i32,radius as i32,true))?;
-            launch!(blur<<<[blocks,1,1],[128,1,1]>>>(&temp,&out,width as i32,height as i32,radius as i32,false))?;
+            launch!(blur<<<[blocks,1,1],[128,1,1]>>>(&input,&temp,width as u32,height as u32,radius as i32,true))?;
+            launch!(blur<<<[blocks,1,1],[128,1,1]>>>(&temp,&out,width as u32,height as u32,radius as i32,false))?;
         }
         (
-            width as i32,
-            height as i32,
+            width as u32,
+            height as u32,
             out.to_vec()?,
             format!("Two-pass box blur · radius {radius}px"),
         )

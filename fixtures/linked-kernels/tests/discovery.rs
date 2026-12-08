@@ -1,6 +1,6 @@
 #[mimir::mimir_global]
-fn same_name(values: &mut [u32]) {
-    values[global_id.x] = 2u32;
+fn same_name(values: &mut [usize]) {
+    values[global_id.x] = 2usize;
 }
 #[test]
 fn dependency_exports_survive_linking_and_names_do_not_collide() {
@@ -11,8 +11,8 @@ fn dependency_exports_survive_linking_and_names_do_not_collide() {
 }
 
 #[mimir::mimir_global]
-fn identical_dependency_ir(values: &mut [u32]) {
-    values[global_id.x] = 1u32;
+fn identical_dependency_ir(values: &mut [usize]) {
+    values[global_id.x] = 1usize;
 }
 #[test]
 fn identical_ir_from_different_crates_is_one_entry() {

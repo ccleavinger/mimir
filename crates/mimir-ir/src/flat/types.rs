@@ -1,3 +1,4 @@
+use super::CapabilityKind;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -23,9 +24,29 @@ pub enum ScalarType {
     I32,
     U32,
     F32,
+    F16,
+    BF16,
 }
 
 impl ScalarType {
+    pub const fn is_float(self) -> bool {
+        matches!(self, Self::F32 | Self::F16 | Self::BF16)
+    }
+    pub const fn is_low_precision(self) -> bool {
+        matches!(self, Self::F16 | Self::BF16)
+    }
+    /// Bool retains its legacy four-byte ABI until the separate bool migration.
+    pub const fn storage_bytes(self) -> usize {
+        if self.is_low_precision() {
+            2
+        } else {
+            4
+        }
+    }
+    pub fn byte_len(self, elements: usize) -> Option<usize> {
+        elements.checked_mul(self.storage_bytes())
+    }
+
     pub fn is_numeric(self) -> bool {
         self != Self::Bool
     }
@@ -68,6 +89,24 @@ pub enum Type {
         space: AddressSpace,
         access: Access,
     },
+    MemTile {
+        element: ScalarType,
+        space: AddressSpace,
+        access: Access,
+    },
+    /// Zero-sized SSA proof introduced only by a capable switch edge.
+    Capability(CapabilityKind),
+    RegTile {
+        element: ScalarType,
+        role: MatrixRole,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MatrixRole {
+    MatrixA,
+    MatrixB,
+    Accumulator,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +115,8 @@ pub enum Literal {
     I32(i32),
     U32(u32),
     F32(u32),
+    F16(u16),
+    BF16(u16),
 }
 impl Literal {
     pub fn ty(self) -> ScalarType {
@@ -84,6 +125,8 @@ impl Literal {
             Self::I32(_) => ScalarType::I32,
             Self::U32(_) => ScalarType::U32,
             Self::F32(_) => ScalarType::F32,
+            Self::F16(_) => ScalarType::F16,
+            Self::BF16(_) => ScalarType::BF16,
         }
     }
     pub fn f32(value: f32) -> Self {
@@ -133,7 +176,7 @@ pub enum Variable {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Header {
     pub parameters: Vec<Parameter>,
-    /// Positional u32 tuning inputs, distinct from invocation parameters.
+    /// Positional u32 kernel constant inputs, distinct from invocation parameters.
     pub constants: Vec<ConstantId>,
     pub derived_constants: Vec<DerivedConstant>,
     pub variables: Vec<Variable>,
@@ -173,6 +216,7 @@ pub enum Builtin {
     WorkgroupId,
     LocalId,
     WorkgroupSize,
+    SubgroupLocalId,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Axis {
@@ -252,9 +296,57 @@ pub enum ValueOp {
         op: TernaryIntrinsic,
         args: [Operand; 3],
     },
+    /// Non-owning 2D view. Strides are in elements, not bytes.
+    MemTile {
+        buffer: Operand,
+        shape: [Operand; 2],
+        strides: [Operand; 2],
+        layout: TileLayout,
+        access: Access,
+    },
+    TileSlice {
+        view: Operand,
+        origin: [Operand; 2],
+        shape: [Operand; 2],
+    },
+    TileTranspose {
+        view: Operand,
+    },
+    TileLoad {
+        view: Operand,
+        index: [Operand; 2],
+    },
+    MatFill {
+        shape: [Operand; 2],
+        value: Operand,
+    },
+    MatLoad {
+        role: MatrixRole,
+        shape: [Operand; 2],
+        view: Operand,
+    },
+    MatMulAdd {
+        a: Operand,
+        b: Operand,
+        accumulator: Operand,
+    },
+    /// Bit-preserving indexed exchange within a full, convergent subgroup.
+    /// The caller must provide an active source lane. No memory barrier.
+    SubgroupShuffle {
+        value: Operand,
+        index: Operand,
+    },
 }
+/// Static addressing classification; dynamic strides remain SSA operands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TileLayout {
+    RowMajor,
+    ColMajor,
+    Strided,
+}
+
 impl ValueOp {
-    fn operands(&self) -> Vec<Operand> {
+    pub(crate) fn operands(&self) -> Vec<Operand> {
         match self {
             Self::Copy(a)
             | Self::Unary { value: a, .. }
@@ -264,6 +356,23 @@ impl ValueOp {
             Self::Load { buffer, index } => vec![*buffer, *index],
             Self::BinaryIntrinsic { args, .. } => args.to_vec(),
             Self::TernaryIntrinsic { args, .. } => args.to_vec(),
+            Self::MemTile {
+                buffer,
+                shape,
+                strides,
+                ..
+            } => vec![*buffer, shape[0], shape[1], strides[0], strides[1]],
+            Self::TileSlice {
+                view,
+                origin,
+                shape,
+            } => vec![*view, origin[0], origin[1], shape[0], shape[1]],
+            Self::TileTranspose { view } => vec![*view],
+            Self::TileLoad { view, index } => vec![*view, index[0], index[1]],
+            Self::MatFill { shape, value } => vec![shape[0], shape[1], *value],
+            Self::MatLoad { shape, view, .. } => vec![shape[0], shape[1], *view],
+            Self::MatMulAdd { a, b, accumulator } => vec![*a, *b, *accumulator],
+            Self::SubgroupShuffle { value, index } => vec![*value, *index],
             Self::Builtin { .. } => vec![],
         }
     }
@@ -277,6 +386,40 @@ impl ValueOp {
             Self::Load { buffer, index } => vec![buffer, index],
             Self::BinaryIntrinsic { args, .. } => args.iter_mut().collect(),
             Self::TernaryIntrinsic { args, .. } => args.iter_mut().collect(),
+            Self::MemTile {
+                buffer,
+                shape,
+                strides,
+                ..
+            } => {
+                let [rows, cols] = shape;
+                let [rs, cs] = strides;
+                vec![buffer, rows, cols, rs, cs]
+            }
+            Self::TileSlice {
+                view,
+                origin,
+                shape,
+            } => {
+                let [row, col] = origin;
+                let [rows, cols] = shape;
+                vec![view, row, col, rows, cols]
+            }
+            Self::TileTranspose { view } => vec![view],
+            Self::TileLoad { view, index } => {
+                let [row, col] = index;
+                vec![view, row, col]
+            }
+            Self::MatFill { shape, value } => {
+                let [r, c] = shape;
+                vec![r, c, value]
+            }
+            Self::MatLoad { shape, view, .. } => {
+                let [r, c] = shape;
+                vec![r, c, view]
+            }
+            Self::MatMulAdd { a, b, accumulator } => vec![a, b, accumulator],
+            Self::SubgroupShuffle { value, index } => vec![value, index],
             Self::Builtin { .. } => vec![],
         }
     }
@@ -301,7 +444,34 @@ pub enum Instruction {
         arguments: Vec<Operand>,
         constants: Vec<ConstantOperand>,
     },
+    TileStore {
+        view: Operand,
+        index: [Operand; 2],
+        value: Operand,
+    },
+    /// Workgroup-distributed global-to-workgroup copy. No implicit barrier.
+    TileCopy {
+        source: Operand,
+        destination: Operand,
+    },
+    /// Bit-preserving scalar transport used by tile-copy lowering. Source and
+    /// destination must not overlap; no arithmetic format conversion occurs.
+    CopyElement {
+        source: Operand,
+        source_index: Operand,
+        destination: Operand,
+        destination_index: Operand,
+    },
+    RequireCapability {
+        capability: CapabilityKind,
+        witness: Operand,
+    },
+    MatStore {
+        tile: Operand,
+        view: Operand,
+    },
 }
+
 impl Instruction {
     pub(crate) fn result(&self) -> Option<ValueId> {
         match self {
@@ -310,8 +480,25 @@ impl Instruction {
             _ => None,
         }
     }
+
     pub(crate) fn operands_mut(&mut self) -> Vec<&mut Operand> {
         match self {
+            Self::TileStore { view, index, value } => {
+                let [row, col] = index;
+                vec![view, row, col, value]
+            }
+            Self::TileCopy {
+                source,
+                destination,
+            } => vec![source, destination],
+            Self::CopyElement {
+                source,
+                source_index,
+                destination,
+                destination_index,
+            } => vec![source, source_index, destination, destination_index],
+            Self::MatStore { tile, view } => vec![tile, view],
+            Self::RequireCapability { witness, .. } => vec![witness],
             Self::Value { op, .. } => op.operands_mut(),
             Self::Store {
                 buffer,
@@ -322,8 +509,22 @@ impl Instruction {
             Self::Barrier => vec![],
         }
     }
+
     pub(crate) fn operands(&self) -> Vec<Operand> {
         match self {
+            Self::TileStore { view, index, value } => vec![*view, index[0], index[1], *value],
+            Self::TileCopy {
+                source,
+                destination,
+            } => vec![*source, *destination],
+            Self::CopyElement {
+                source,
+                source_index,
+                destination,
+                destination_index,
+            } => vec![*source, *source_index, *destination, *destination_index],
+            Self::MatStore { tile, view } => vec![*tile, *view],
+            Self::RequireCapability { witness, .. } => vec![*witness],
             Self::Value { op, .. } => op.operands(),
             Self::Store {
                 buffer,
@@ -335,11 +536,13 @@ impl Instruction {
         }
     }
 }
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Edge {
     pub target: BlockId,
     pub arguments: Vec<Operand>,
 }
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Terminator {
     Branch(Edge),
@@ -352,10 +555,22 @@ pub enum Terminator {
     /// Structural-only merge/continue placeholder with no executable incoming
     /// path. Validation rejects reachable uses or nonempty placeholder blocks.
     Unreachable,
+    /// Capable target's first block argument receives an implicit SSA witness;
+    /// `capable.arguments` binds only its remaining ordinary block arguments.
+    SwitchCap {
+        capability: CapabilityKind,
+        capable: Edge,
+        fallback: Edge,
+    },
+    CompileError(String),
 }
+
 impl Terminator {
     pub(crate) fn edges(&self) -> Vec<&Edge> {
         match self {
+            Self::SwitchCap {
+                capable, fallback, ..
+            } => vec![capable, fallback],
             Self::Branch(e) => vec![e],
             Self::Conditional {
                 then_edge,
@@ -365,8 +580,12 @@ impl Terminator {
             _ => vec![],
         }
     }
+
     pub(crate) fn edges_mut(&mut self) -> Vec<&mut Edge> {
         match self {
+            Self::SwitchCap {
+                capable, fallback, ..
+            } => vec![capable, fallback],
             Self::Branch(e) => vec![e],
             Self::Conditional {
                 then_edge,
@@ -376,6 +595,7 @@ impl Terminator {
             _ => vec![],
         }
     }
+
     pub(crate) fn operands(&self) -> Vec<Operand> {
         let mut result = match self {
             Self::Conditional { condition, .. } => vec![*condition],
@@ -388,11 +608,13 @@ impl Terminator {
         result
     }
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Merge {
     Selection { merge: BlockId },
     Loop { merge: BlockId, continuing: BlockId },
 }
+
 impl Merge {
     pub(crate) fn target(self) -> BlockId {
         match self {
@@ -400,6 +622,7 @@ impl Merge {
         }
     }
 }
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Block {
     pub id: BlockId,
@@ -408,11 +631,13 @@ pub struct Block {
     pub merge: Option<Merge>,
     pub terminator: Terminator,
 }
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Body {
     pub entry: BlockId,
     pub blocks: Vec<Block>,
 }
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Routine {
     pub header: Header,

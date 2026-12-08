@@ -14,8 +14,8 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 static SIMULATIONS: Mutex<BTreeMap<u64, Arc<Mutex<Simulation>>>> = Mutex::new(BTreeMap::new());
 
 #[mimir_global]
-fn flow(state: &[f32], flux: &mut [f32], size: i32, rain: f32) {
-    let i = (block_idx.x * block_dim.x + thread_idx.x) as i32;
+fn flow(state: &[f32], flux: &mut [f32], size: usize, rain: f32) {
+    let i = (block_idx.x * block_dim.x + thread_idx.x) as usize;
     if i < size * size {
         let x = i % size;
         let y = i / size;
@@ -57,8 +57,8 @@ fn flow(state: &[f32], flux: &mut [f32], size: i32, rain: f32) {
     }
 }
 #[mimir_global]
-fn transport(state: &[f32], flux: &[f32], next: &mut [f32], size: i32, rain: f32) {
-    let i = (block_idx.x * block_dim.x + thread_idx.x) as i32;
+fn transport(state: &[f32], flux: &[f32], next: &mut [f32], size: usize, rain: f32) {
+    let i = (block_idx.x * block_dim.x + thread_idx.x) as usize;
     if i < size * size {
         let x = i % size;
         let y = i / size;
@@ -144,7 +144,7 @@ impl Simulation {
         })
     }
     fn advance(&mut self, steps: usize, rain: f32) -> Result<f64, Error> {
-        let size = self.size as i32;
+        let size = self.size as u32;
         let blocks = ((self.size * self.size) as u32).div_ceil(128);
         let start = Instant::now();
         for _ in 0..steps {
@@ -355,6 +355,7 @@ fn comparison(sim: &Simulation, steps: usize, rain: f32) -> Result<Value, Error>
         json!({"comparison":true,"size":sim.size,"steps":steps,"gpu_ms":gpu_ms,"cpu_ms":cpu_ms,"readback_ms":readback_ms,"speedup":cpu_ms/gpu_ms.max(0.000001),"max_error":max,"terrain_max_error":terrain_max,"rmse":(squared/cpu.len() as f64).sqrt(),"tolerance":tolerance,"passed":max<=tolerance}),
     )
 }
+
 pub fn run(path: &str, args: &Value) -> Result<Value, Error> {
     let rain = rainfall(args)?;
     if path == "/api/erosion-create" {

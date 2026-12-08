@@ -118,9 +118,9 @@ fn assemble(ptx: &str) {
     std::fs::remove_file(source).unwrap();
     std::fs::remove_file(binary).unwrap();
 }
-fn generate(module: Module, tuning: &[u32]) -> String {
+fn generate(module: Module, constant_values: &[u32]) -> String {
     let module = module.validate().unwrap();
-    let spec = module.specialize_kernel(0, tuning).unwrap();
+    let spec = module.specialize_kernel(0, constant_values).unwrap();
     let ptx = compile(&module, &spec).unwrap();
     assert!(!ptx.contains(".extern"));
     assemble(&ptx);
@@ -287,6 +287,8 @@ fn memory_spaces_boolean_slots_builtins_and_specialized_storage() {
         ScalarType::I32,
         ScalarType::U32,
         ScalarType::F32,
+        ScalarType::F16,
+        ScalarType::BF16,
     ]
     .into_iter()
     .flat_map(|t| {
@@ -318,6 +320,8 @@ fn memory_spaces_boolean_slots_builtins_and_specialized_storage() {
             ScalarType::I32 => Literal::I32(-3),
             ScalarType::U32 => Literal::U32(8),
             ScalarType::F32 => Literal::f32(-0.0),
+            ScalarType::F16 => Literal::F16(0x8000),
+            ScalarType::BF16 => Literal::BF16(0x8000),
         });
         k.routine.body.blocks[0]
             .instructions

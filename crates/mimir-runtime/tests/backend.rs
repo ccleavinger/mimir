@@ -15,6 +15,7 @@ struct Stats {
     allocations: usize,
     reads: usize,
     launches: usize,
+    preparations: usize,
     grid: [u32; 3],
     workgroup: [u32; 3],
 }
@@ -66,6 +67,27 @@ impl DeviceBackend for MockDevice {
     fn backend_name(&self) -> &'static str {
         "mock"
     }
+    fn prepare(
+        &self,
+        launch: &Launch<'_>,
+    ) -> ExecutionResult<Option<mimir_runtime::KernelLoweringPlan>> {
+        launch.validate_device(self)?;
+        self.stats.lock().unwrap().preparations += 1;
+        if launch.workgroup()[0] > 64 {
+            return Err(ExecutionError::new("workgroup exceeds mock limit".into())
+                .with_kind(mimir_runtime::ExecutionErrorKind::ResourceExhausted));
+        }
+        Ok(None)
+    }
+
+    unsafe fn launch_timed(
+        &self,
+        launch: &Launch<'_>,
+    ) -> ExecutionResult<Option<std::time::Duration>> {
+        unsafe { self.launch(launch) }?;
+        Ok((launch.workgroup()[0] != 16)
+            .then(|| std::time::Duration::from_nanos(u64::from(launch.workgroup()[0]))))
+    }
     fn buffer(
         self: Arc<Self>,
         element: ScalarType,
@@ -110,6 +132,12 @@ impl DeviceBackend for MockDevice {
         let native = buffer.as_any().downcast_ref::<MockBuffer>().unwrap();
         native.words.lock().unwrap()[0] =
             value + launch.specialized().kernel.constants[&ConstantId(0)];
+        if launch.grid()[0] == 99 {
+            return Err(
+                ExecutionError::new("mock failure after output write".into())
+                    .with_kind(mimir_runtime::ExecutionErrorKind::Compiler),
+            );
+        }
         Ok(())
     }
 }
@@ -165,6 +193,141 @@ fn registered(runtime: &Runtime) -> mimir_runtime::KernelHandle {
     let module = kernel();
     let hash = module.clone().validate().unwrap().kernel_hash(0).unwrap();
     runtime.register(hash, module).unwrap()
+}
+
+#[test]
+fn prepared_candidates_only_retry_before_submission_and_recheck_buffer_owners() {
+    use mimir_runtime::{ExecutionErrorKind, KernelCandidate, LoweringPreference};
+    let context = MockDevice::new();
+    let device = Device::from_backend(context.clone());
+    let array = GpuArray::<u32>::from_slice_on(&device, &[0]).unwrap();
+    let foreign = Device::from_backend(MockDevice::new())
+        .buffer_from_slice(&[0u32])
+        .unwrap();
+    let args = [Argument::Usize(7), Argument::Buffer(array.as_buffer())];
+    let kernel = registered(&Runtime::default());
+    let candidate = |threads, grid| KernelCandidate {
+        kernel: kernel.clone(),
+        constants: vec![3],
+        grid: [grid, 1, 1],
+        workgroup: [threads, 1, 1],
+        preference: LoweringPreference::Auto,
+    };
+    let chosen = device
+        .prepare_first(
+            &[candidate(128, 1), candidate(8, 99), candidate(4, 7)],
+            &args,
+        )
+        .unwrap();
+    assert_eq!(chosen.index, 1);
+    assert_eq!(
+        chosen.rejections[0].error.kind,
+        ExecutionErrorKind::ResourceExhausted
+    );
+    assert_eq!(context.stats.lock().unwrap().launches, 0);
+    let invalid = unsafe {
+        chosen
+            .launch
+            .launch(&[Argument::Usize(7), Argument::Buffer(&foreign)])
+    };
+    assert_eq!(
+        invalid.unwrap_err().kind,
+        ExecutionErrorKind::InvalidRequest
+    );
+    assert_eq!(context.stats.lock().unwrap().launches, 0);
+    let failed = unsafe { chosen.launch.launch(&args) };
+    assert_eq!(failed.unwrap_err().kind, ExecutionErrorKind::Compiler);
+    assert_eq!(array.to_vec().unwrap(), [10]);
+    let stats = context.stats.lock().unwrap();
+    assert_eq!(
+        (stats.preparations, stats.launches, stats.workgroup[0]),
+        (2, 1, 8)
+    );
+}
+
+#[test]
+fn opt_in_tuning_can_replace_the_selector_and_cache_context_specific_winners() {
+    use mimir_runtime::{KernelCandidate, LoweringPreference, tuning::*};
+    let device = Device::from_backend(MockDevice::new());
+    let scratch = GpuArray::<u32>::from_slice_on(&device, &[0]).unwrap();
+    let live = GpuArray::<u32>::from_slice_on(&device, &[73]).unwrap();
+    let args = [Argument::Usize(7), Argument::Buffer(scratch.as_buffer())];
+    let kernel = registered(&Runtime::default());
+    let candidates: Vec<_> = [32, 16, 8, 128]
+        .into_iter()
+        .map(|threads| KernelCandidate {
+            kernel: kernel.clone(),
+            constants: vec![3],
+            grid: [1; 3],
+            workgroup: [threads, 1, 1],
+            preference: LoweringPreference::Auto,
+        })
+        .collect();
+    let mut resets = [0; 4];
+    let options = TuneOptions {
+        warmups: 1,
+        samples: 2,
+        mode: TimingMode::Device,
+    };
+    let validate = |_| {
+        (scratch.to_vec().map_err(|e| e.to_string())? == [10])
+            .then_some(())
+            .ok_or_else(|| "unexpected scratch output".into())
+    };
+    let fastest = unsafe {
+        tune(
+            &device,
+            &candidates,
+            &args,
+            options,
+            &FastestMedian,
+            |index| {
+                resets[index] += 1;
+                Ok(())
+            },
+            validate,
+        )
+    }
+    .unwrap();
+    assert_eq!(fastest.winner.as_ref().unwrap().0, 2);
+    assert!(matches!(
+        fastest.reports[1].rejection,
+        Some(TuningRejection::DeviceTimingUnavailable)
+    ));
+    assert!(matches!(
+        fastest.reports[3].rejection,
+        Some(TuningRejection::Preparation(_))
+    ));
+    assert_eq!(resets, [3, 2, 3, 0]);
+    let first = |reports: &[CandidateReport], _| {
+        reports
+            .iter()
+            .find(|report| report.rejection.is_none())
+            .map(|report| report.index)
+    };
+    let custom = unsafe {
+        tune(
+            &device,
+            &candidates,
+            &args,
+            options,
+            &first,
+            |_| Ok(()),
+            validate,
+        )
+    }
+    .unwrap();
+    assert_eq!(custom.winner.as_ref().unwrap().0, 0);
+    assert_eq!(live.to_vec().unwrap(), [73]);
+    let mut cache = TuningCache::new(&device);
+    cache.remember("matrix", &fastest).unwrap();
+    assert_eq!(
+        cache.winner(&"matrix", &candidates, TimingMode::Device),
+        Some(2)
+    );
+    assert_eq!(cache.winner(&"matrix", &candidates, TimingMode::Host), None);
+    let mut other = TuningCache::new(&Device::from_backend(MockDevice::new()));
+    assert!(other.remember("matrix", &fastest).is_err());
 }
 
 #[test]
@@ -335,7 +498,7 @@ impl DeviceBackend for OtherDevice {
         _: ScalarType,
         _: &[u32],
     ) -> ExecutionResult<Arc<dyn BufferBackend>> {
-        Err(ExecutionError("unused".into()))
+        Err(ExecutionError::new("unused".into()))
     }
     fn read(&self, _: &dyn BufferBackend) -> ExecutionResult<Vec<u32>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -397,4 +560,59 @@ fn backend_free_runtime_has_no_discovered_devices() {
     let runtime = Runtime::default();
     assert!(runtime.devices().unwrap().is_empty());
     assert!(runtime.default_device().is_err());
+}
+
+#[test]
+fn host_usize_arguments_are_checked_and_lowered_before_backend_dispatch() {
+    use mimir_runtime::AsArgument;
+    let context = MockDevice::new();
+    let device = Device::from_backend(context.clone());
+    let runtime = Runtime::default();
+    let kernel = registered(&runtime);
+    let buffer = device.buffer_from_slice(&[0u32]).unwrap();
+    for value in [0usize, 7, u32::MAX as usize] {
+        let argument = value.as_argument();
+        let forwarded = argument.as_argument();
+        unsafe {
+            device.launch(
+                &kernel,
+                &[0],
+                [1; 3],
+                [1; 3],
+                &[forwarded, Argument::Buffer(&buffer)],
+            )
+        }
+        .unwrap();
+        assert_eq!(device.read_typed::<u32>(&buffer).unwrap(), [value as u32]);
+    }
+    assert_eq!(context.stats.lock().unwrap().launches, 3);
+    assert!(
+        device
+            .inspect_kernel(
+                &kernel,
+                &[0],
+                [1; 3],
+                [1; 3],
+                &[Argument::from(4usize), Argument::Buffer(&buffer)]
+            )
+            .is_ok()
+    );
+    #[cfg(target_pointer_width = "64")]
+    {
+        let too_large = u32::MAX as usize + 1;
+        let args = [too_large.as_argument(), Argument::Buffer(&buffer)];
+        let error = unsafe { device.launch(&kernel, &[0], [1; 3], [1; 3], &args) }.unwrap_err();
+        assert_eq!(
+            error.kind,
+            mimir_runtime::ExecutionErrorKind::InvalidRequest
+        );
+        assert_eq!(error.kernel, Some(kernel.semantic_hash()));
+        assert!(error.to_string().contains("exceeds the GPU u32 range"));
+        assert!(
+            device
+                .inspect_kernel(&kernel, &[0], [1; 3], [1; 3], &args)
+                .is_err()
+        );
+        assert_eq!(context.stats.lock().unwrap().launches, 3);
+    }
 }

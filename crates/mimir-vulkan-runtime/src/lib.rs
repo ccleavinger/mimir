@@ -27,6 +27,8 @@ use mimir_runtime_core::{Backend, DeviceBackend, ExecutionResult};
 use std::sync::Arc;
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
+mod low_precision;
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
 mod vulkan;
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
 pub use vulkan::{VulkanBuffer, VulkanDevice};

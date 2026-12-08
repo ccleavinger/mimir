@@ -28,17 +28,19 @@ impl syn::parse::Parse for SourceModule {
     }
 }
 
+/// Compile a kernel into its semantic hash and a linked IR artifact.
 #[proc_macro_attribute]
-pub fn mimir_global(_attr: TokenStream, item: TokenStream) -> TokenStream {
+pub fn mimir_global(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let _ = parse_macro_input!(attr as syn::parse::Nothing);
     let input = parse_macro_input!(item as SourceFunction);
+    let checking =
+        mimir_rs_compiler::checking::scope([mimir_rs_compiler::checking::function(&input)]);
     let result = (|| {
         let ast = mimir_rs_compiler::frontend::parse_kernel_source(&input)?;
-        let validated = ast
-            .validate()
-            .map_err(|e| syn::Error::new(input.sig.ident.span(), e.to_string()))?;
+        let validated = ast.validate().map_err(|e| input.error(e.span, e.message))?;
         let module = validated
             .to_ir()
-            .map_err(|e| syn::Error::new(input.sig.ident.span(), e.to_string()))?;
+            .map_err(|e| input.error(e.span, e.message))?;
         let validated = module
             .clone()
             .validate()
@@ -52,11 +54,15 @@ pub fn mimir_global(_attr: TokenStream, item: TokenStream) -> TokenStream {
         Ok::<_, syn::Error>((bytes, hash.0))
     })();
     match result {
-        Err(e) => e.to_compile_error().into(),
+        Err(e) => {
+            let error = e.to_compile_error();
+            quote!(#checking #error).into()
+        }
         Ok((bytes, hash)) => {
             let name = input.sig.ident;
             let vis = input.vis;
             quote! {
+                #checking
                 #[allow(non_upper_case_globals)]
                 #vis const #name: ::mimir::KernelHash = ::mimir::KernelHash([#(#hash),*]);
                 ::mimir::embed_ir!(&[#name], &[#(#bytes),*]);
@@ -71,6 +77,12 @@ pub fn mimir_global(_attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn mimir_module(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as SourceModule);
+    let checking = mimir_rs_compiler::checking::scope(
+        input
+            .functions
+            .iter()
+            .map(mimir_rs_compiler::checking::function),
+    );
     let result = (|| -> syn::Result<proc_macro2::TokenStream> {
         let mut functions = vec![];
         for mut f in input.functions {
@@ -112,10 +124,15 @@ pub fn mimir_module(_attr: TokenStream, item: TokenStream) -> TokenStream {
             }
         }
         Ok(
-            quote! {#vis mod #name{#(#definitions)* ::mimir::embed_ir!(&[#(#hashes),*],&[#(#bytes),*]);}},
+            quote! {#vis mod #name{#checking #(#definitions)* ::mimir::embed_ir!(&[#(#hashes),*],&[#(#bytes),*]);}},
         )
     })();
-    result.unwrap_or_else(|e| e.to_compile_error()).into()
+    result
+        .unwrap_or_else(|e| {
+            let error = e.to_compile_error();
+            quote!(#checking #error)
+        })
+        .into()
 }
 
 mod launch;

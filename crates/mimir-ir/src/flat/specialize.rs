@@ -63,7 +63,8 @@ impl SpecializedRoutine {
 pub struct SpecializedKernel {
     pub kernel_index: usize,
     pub identity: SemanticHash,
-    pub tuning_values: Vec<u32>,
+    /// Values supplied for the kernel constants, in declaration order.
+    pub constant_values: Vec<u32>,
     pub kernel: SpecializedRoutine,
     pub functions: BTreeMap<FunctionInstance, SpecializedRoutine>,
 }
@@ -73,7 +74,7 @@ impl SpecializedKernel {
     /// compiler version and all code-generating options. Launch dimensions are
     /// not an intrinsic IR field or an implicit part of this key.
     pub fn variant_key(&self, target: &[u8], options: &[u8]) -> VariantKey {
-        super::identity::variant_key(self.identity, &self.tuning_values, target, options)
+        super::identity::variant_key(self.identity, &self.constant_values, target, options)
     }
 }
 
@@ -87,7 +88,7 @@ pub(crate) fn resolve(a: ConstantOperand, values: &BTreeMap<ConstantId, u32>) ->
 fn specialize(r: &Routine, inputs: &[u32]) -> Result<SpecializedRoutine, SpecializationError> {
     let h = &r.header;
     if inputs.len() != h.constants.len() {
-        return Err(SpecializationError("tuning constant count mismatch".into()));
+        return Err(SpecializationError("kernel constant count mismatch".into()));
     }
 
     let mut constants: BTreeMap<_, _> = h
@@ -133,7 +134,7 @@ fn specialize(r: &Routine, inputs: &[u32]) -> Result<SpecializedRoutine, Special
                 element,
                 space,
                 length,
-                bytes: u64::from(length) * 4,
+                bytes: (u64::from(length) * element.storage_bytes() as u64 + 3) & !3,
             });
         }
     }
@@ -166,17 +167,18 @@ fn specialize(r: &Routine, inputs: &[u32]) -> Result<SpecializedRoutine, Special
 }
 
 impl ValidatedModule {
+    /// Specialize a kernel using constant values in header declaration order.
     pub fn specialize_kernel(
         &self,
         index: usize,
-        constants: &[u32],
+        constant_values: &[u32],
     ) -> Result<SpecializedKernel, SpecializationError> {
         let k = self
             .module
             .kernels
             .get(index)
             .ok_or_else(|| SpecializationError("unknown kernel index".into()))?;
-        let kernel = specialize(&k.routine, constants)?;
+        let kernel = specialize(&k.routine, constant_values)?;
         let mut pending: Vec<_> = kernel.calls.values().cloned().collect();
         let mut functions = BTreeMap::new();
         while let Some(instance) = pending.pop() {
@@ -199,7 +201,7 @@ impl ValidatedModule {
             identity: self
                 .kernel_hash(index)
                 .map_err(|e| SpecializationError(e.to_string()))?,
-            tuning_values: constants.to_vec(),
+            constant_values: constant_values.to_vec(),
             kernel,
             functions,
         })

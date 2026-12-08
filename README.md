@@ -80,8 +80,8 @@ shared files. Each kernel emits a same-named `KernelHash` constant: the canonica
 SHA-256 identity of its validated IR and reachable device functions, independent
 of Rust paths, debug names, module indices and target backend. Equal kernels
 share one registry entry even when embedded by different crates or uploaded
-later. Backend-specific tuning and compilation fingerprints remain separate
-variant-cache keys.
+later. Kernel constant values and backend compilation fingerprints are part of
+the variant cache key.
 
 To group kernels and device functions, use a self-contained GPU module:
 
@@ -92,7 +92,7 @@ mod math {
     fn twice(x: u32) -> u32 { return x * 2; }
     #[kernel]
     pub fn transform(values: &mut [u32]) {
-        let i: u32 = global_id.x;
+        let i: usize = global_id.x;
         values[i] = twice(values[i]);
     }
 }
@@ -102,7 +102,41 @@ Device functions use module-local names, explicit scalar return types and
 explicit `return` statements. Whole-module validation rejects unresolved calls,
 argument mismatches and recursion. The Vulkan compiler specializes and inlines
 the reachable function graph. Generic device functions and cross-module device
-calls are currently rejected; kernel u32 const generics are supported.
+calls are currently rejected; kernel `usize` and `u32` const generics are supported.
+
+In the Rust GPU frontend, memory indices and sizes use `usize`: buffer indices,
+shared allocation lengths, tile dimensions/coordinates/strides, and `step_by`
+arguments require it. Builtin IDs and workgroup dimensions have source type
+`usize`. Unsuffixed integers infer `usize` from these uses, so `let i = 0;
+output[i] = value;` works. Numeric `u32` data and arithmetic remain supported;
+convert a numeric word explicitly with `as usize` before using it as an index or
+size. The source checker tracks this distinction through locals, aliases,
+assignments, buffer loads, and helper interfaces. The generated shadow function
+also uses real Rust `usize` indexing and size APIs, without inserted index,
+allocation-length, or `step_by` casts that would hide mismatches.
+
+```rust
+#[mimir::mimir_global]
+fn indexed<const N: usize>(input: &[f32], output: &mut [f32], start: u32) {
+    let offset: usize = start as usize;
+    for i in (global_id.x..N).step_by(block_dim.x) {
+        output[i] = input[offset + i] * 2.0;
+    }
+}
+```
+
+Both source types lower to IR `u32`; GPU `usize` has 32-bit range and arithmetic,
+`usize::MAX` is `u32::MAX`, and `usize::BITS` is the numeric `u32` value 32, as
+with Rust's associated constant typing. Existing IR and the host ABI are
+unchanged. Host `usize` scalar arguments are accepted by `launch!` and
+`AsArgument`, checked for u32 range, and narrowed at the launch boundary.
+The `launch!` macro also checks/narrows usize const-generic arguments.
+Out-of-range values return launch errors instead of truncating. Explicit runtime
+calls can use `Argument::Usize(value)` or `value.into()` for scalar arguments;
+their kernel constant values and backing integer buffers still use `u32`.
+Host Rust `usize` keeps its platform width.
+Kernel `u32` const generics remain valid for numeric data; convert them with
+`as usize` for a size. The matmul kernels use `usize` for dimensions and indexing.
 
 For runtime uploads, compute the hash from validated IR and supply it during
 registration. The same `KernelHash` type is used by Rust macros and uploads:
@@ -147,7 +181,8 @@ unsafe {
 The default form is `launch!(kernel<<<grid, workgroup>>>(arguments...))`.
 Use `launch!(device; kernel<<<...>>>(...))` to select a device with the shared
 runtime, or `launch!(runtime, device; kernel<<<...>>>(...))` for an isolated
-runtime. Tuning arguments are optional.
+runtime. The const-generic arguments in angle brackets are optional.
+Their values specialize the kernel before code generation.
 Launches return `Result<(), LaunchError>` and require the same unsafe execution
 obligations as `Device::launch`. Scalars (`u32`, `i32`, `f32`, `bool`), buffers,
 references, `Literal` and existing `Argument` values are accepted. Unsuffixed
@@ -182,8 +217,8 @@ Future backends belong behind features of the same runtime, with the facade
 remaining the application interface.
 
 Compilation uses the flat IR's specialization and semantic variant keys. Each
-device caches compiled kernels in memory, including tuning values, target and
-driver identity and compiler format version in its fingerprints. Vulkan also
+device caches compiled kernels in memory. Its cache keys include kernel constant
+values, target and driver identity, and the compiler format version. Vulkan also
 includes workgroup dimensions; CUDA reads them at launch and reuses modules
 across block sizes.
 
@@ -282,21 +317,113 @@ cargo test -p mimir --test kernel -- --ignored
 cargo test -p mimir --test launch -- --ignored
 cargo test -p mimir --test default_runtime -- --ignored
 cargo test -p mimir --test array -- --ignored
-cargo run -p matmul
+cargo run -p matmul --release
+# Run either 16-bit input demo independently:
+cargo run -p matmul --release -- --precision fp16
+cargo run -p matmul --release -- --precision bf16
 # CUDA only (including Jetson):
 cargo run -p matmul --release --no-default-features --features cuda
 ```
 
 The matmul example defaults to Vulkan. Its `cuda` and `vulkan` features select
 backends; use `--no-default-features --features cuda` to avoid Vulkan initialization.
+`--precision f32|fp16|f16|bf16|all` selects input formats and
+`--kernel naive|shared|portable|all` selects the algorithm (both options default to `all`).
+The scalar baselines are written in `examples/matmul/src/kernels/f32.rs`,
+`fp16.rs`, and `bf16.rs`; `portable.rs` implements the tile algorithm for all three
+input formats. `benchmark.rs` handles uploads,
+ordinary kernel launches, warm timings, and readback; `reference.rs` performs
+f64 verification against the quantized inputs. Mimir supplies the kernel
+programming primitives; matrix algorithms belong in examples or separate libraries.
 
-The ignored test requires a Vulkan compute device. Shader tests invoke
-`spirv-val --target-env vulkan1.1` when installed. Matrix multiplication checks
-both naive and shared-memory implementations against a CPU reference, and
-prints warm pipeline timings. Initial local debug measurements for 64³ were
-1.04 ms naive, 0.97 ms tiled and 2.02 ms CPU; these are smoke measurements, not a
-performance guarantee. The previous implementation did not build at the start
-of migration, so a trustworthy before/after benchmark is unavailable.
+The fp16/bf16 kernels use Mimir's stable wrappers, dense two-byte global inputs,
+and f32 accumulation/output; their shared variants stage operands in their
+original 16-bit format. No nightly floats or additional `half` dependency is
+required. The default workload is A[1024,1024] × B[1024,1024], with 512 times
+the multiply-accumulate work of a 128³ product. Small tail and odd-length cases
+remain correctness tests, not default benchmark workloads. Use `--shape M N K`
+for a custom workload:
+
+```sh
+cargo run -p matmul --release -- --precision fp16 --kernel shared --shape 1024 2048 1024
+cargo run -p matmul --release --no-default-features --features cuda -- --precision bf16
+```
+
+The portable variant uses `MemTile`, synchronous `tile_copy`, and `RegTile`
+fill/load/multiply-add/store operations. It stages BM-by-BK and BK-by-BN panels
+and explicitly pads M/N/K tails with zero. A loop-carried f32 `RegTile` holds
+the accumulator across K panels. Final output stores use a shared tile and
+scalar tail guards.
+
+The example supplies an ordered list of candidates to `Device::prepare_first`.
+Vulkan candidates use one full subgroup per output tile. Native candidates
+require an enabled KHR matrix tuple and proven collective legality. Distributed
+scalar candidates use shuffles and hold up to two elements per lane per tile.
+The shared scalar GEMM supplies its own grid and workgroup on both backends.
+The selected prepared launch can reuse its specialization and executable with
+fresh arguments from the same device.
+
+```sh
+cargo run -p matmul --release -- --kernel portable --precision all --shape 33 47 29 --details
+cargo run -p matmul --release -- --kernel portable --precision fp16 --tune=device
+```
+
+`--tune=device` measures candidates with device timestamps on scratch output.
+`--tune=host` uses synchronous host elapsed time. Ordinary runs use the
+developer's candidate order. The `mimir::tuning` API accepts a custom
+`CandidateSelector` and provides a context-bound in-memory `TuningCache`
+for callers that want to reuse a winner. `Device::discover_groups` exposes
+alternate providers before callers allocate provider-owned buffers.
+
+The demo uses clap for typed options, generated help, and validation. Run
+`--help` for all options. `--iterations N` collects N timed samples per CPU/GPU
+implementation (default: 10), after one untimed warm-up. Every format's table
+includes a single-threaded scalar f32 CPU baseline alongside the selected naive,
+shared, and portable GPU kernels, with median/minimum milliseconds, maximum numerical
+error, and verification status. The CPU uses the same quantized input values,
+decoded to f32 before timing, and is checked against the independent f64 oracle.
+Its input/output allocations are also outside the timed section; it is an
+illustrative scalar baseline, not an optimized BLAS comparison.
+
+The `vs CPU` column is CPU median divided by GPU median: `4.00x` means four
+times faster, while `0.50x` means twice as slow. Speedups are green and slowdowns
+yellow; zero or invalid durations produce `n/a`. GPU timings include submission
+and synchronization, with input data already resident. Host conversion,
+compilation, uploads, readback, and f64 reference work are excluded; shader
+emulation remains included. These are not GPU timestamp or transfer-inclusive
+timings. Use `--release` for performance comparisons; debug runs display a reminder.
+
+The `console` crate highlights timings in cyan, fallback warnings in yellow,
+emulation in magenta, successful verification in green, and errors in red.
+Warnings identify the input format/kernel and explain each emulated operation
+in plain language. `--color auto|always|never` controls benchmark colors;
+`auto` honors redirected streams and `NO_COLOR`. `--details` adds storage,
+arithmetic, and launch metadata without cluttering the default results:
+
+```sh
+cargo run -p matmul --release -- --precision bf16 --iterations 20 --details --color always
+```
+
+Vulkan enables supported 16-bit storage and native fp16 features automatically.
+On eligible devices, fp16 conversion and basic arithmetic use native instructions;
+`--details` reports `native-16bit` storage and the scalar fp16 kernels run without
+format-emulation warnings. Portable matrix operations use native KHR instructions
+when their shapes, types, layouts, and launches match enabled device properties;
+other combinations report scalar matrix emulation. Global storage, shared/local storage, arithmetic, and numerical controls
+are checked independently. BF16 storage also uses direct 16-bit accesses when
+available; native BF16 transport/widening requires `VK_KHR_shader_bfloat16`.
+General BF16 narrowing retains deterministic software RNE, since native BF16
+conversion may use RTZ. Unsupported paths keep the dense software fallback and
+report only the emulation actually used by that kernel.
+
+The example reports matrix, scalar, and storage lowering through kernel
+inspection. Vulkan native matrix eligibility uses queried operation properties;
+CUDA currently uses scalar matrix fallback. On the tested Radeon 760M, the
+native path supports 16-by-16-by-16 fp16 inputs with f32 accumulation; its queried
+table has no f32- or bf16-input operation, so those formats remain emulated. Its ignored
+execution test requires a usable GPU; `cargo test -p matmul --all-features`
+also compiles every written kernel for PTX and SPIR-V and invokes `ptxas` and
+`spirv-val --target-env vulkan1.1` when those tools are installed.
 
 The `measure` example records current hash verification/registration and
 compilation costs: `cargo run -p mimir --example measure --release`. Run with

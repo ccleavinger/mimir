@@ -60,6 +60,49 @@ pub fn walk_stmt<P: KernelAstPass + ?Sized>(
     stmt: &mut RichKernelStmt,
 ) -> Result<(), P::Error> {
     match &mut stmt.stmt {
+        MimirKernelStmt::Capability {
+            capable, fallback, ..
+        } => {
+            pass.block(capable)?;
+            pass.block(fallback)?;
+        }
+        MimirKernelStmt::CapabilityAlias { .. }
+        | MimirKernelStmt::RequireCapability { .. }
+        | MimirKernelStmt::CompileError(_) => {}
+        MimirKernelStmt::MatStore { .. } => {}
+        MimirKernelStmt::RegTile { value, .. } => match value {
+            crate::RegTileExpr::Fill { shape, value } => {
+                for e in shape {
+                    pass.expr(e)?;
+                }
+                pass.expr(value)?;
+            }
+            crate::RegTileExpr::Load { shape, .. } => {
+                for e in shape {
+                    pass.expr(e)?;
+                }
+            }
+            _ => {}
+        },
+        MimirKernelStmt::MemTile { view, .. } => match view {
+            crate::MemTileExpr::FromBuffer { shape, strides, .. } => {
+                for e in shape.iter_mut().chain(strides) {
+                    pass.expr(e)?;
+                }
+            }
+            crate::MemTileExpr::Slice { origin, shape, .. } => {
+                for e in origin.iter_mut().chain(shape) {
+                    pass.expr(e)?;
+                }
+            }
+            crate::MemTileExpr::Transpose { .. } => {}
+        },
+        MimirKernelStmt::TileStore { index, value, .. } => {
+            for e in index {
+                pass.expr(e)?;
+            }
+            pass.expr(value)?;
+        }
         MimirKernelStmt::Let { value, .. } | MimirKernelStmt::ReturnValue(value) => {
             pass.expr(value)?;
         }
@@ -98,7 +141,9 @@ pub fn walk_stmt<P: KernelAstPass + ?Sized>(
             }
         }
         MimirKernelStmt::Block(body) => pass.block(body)?,
-        MimirKernelStmt::Return | MimirKernelStmt::Syncthreads => {}
+        MimirKernelStmt::Return
+        | MimirKernelStmt::Syncthreads
+        | MimirKernelStmt::TileCopy { .. } => {}
     }
     Ok(())
 }
@@ -108,6 +153,11 @@ pub fn walk_expr<P: KernelAstPass + ?Sized>(
     expr: &mut RichMimirExpr,
 ) -> Result<(), P::Error> {
     match &mut expr.expr {
+        MimirExpr::TileLoad { index, .. } => {
+            for e in index.iter_mut() {
+                pass.expr(e)?;
+            }
+        }
         MimirExpr::Call { arguments, .. } => {
             for arg in arguments {
                 pass.expr(arg)?;

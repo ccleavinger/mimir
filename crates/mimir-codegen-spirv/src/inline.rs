@@ -50,6 +50,7 @@ impl Inliner<'_> {
         let mut values = BTreeMap::new();
         let mut storage = BTreeMap::new();
         let mut blocks = BTreeMap::new();
+
         for v in &r.header.variables {
             match v {
                 Variable::Value { id, ty } => {
@@ -93,8 +94,10 @@ impl Inliner<'_> {
 
         for b in &r.body.blocks {
             let mut current = blocks[&b.id];
+
             self.blocks[current.0 as usize].arguments =
                 b.arguments.iter().map(|v| values[v]).collect();
+
             for (index, i) in b.instructions.iter().enumerate() {
                 if let Instruction::Call {
                     result,
@@ -104,8 +107,12 @@ impl Inliner<'_> {
                 } = i
                 {
                     if matches!(b.merge, Some(Merge::Loop { .. })) {
-                        return Err(CompileError("device calls in loop headers require moving the call into a preceding block".into()));
+                        return Err(CompileError(
+                            "device calls in loop headers require moving the call into a preceding block"
+                                .into()
+                        ));
                     }
+
                     let instance = &s.calls[&(b.id, index)];
                     let function = self
                         .module
@@ -115,11 +122,14 @@ impl Inliner<'_> {
                         .find(|f| f.id == *function)
                         .unwrap()
                         .clone();
+
                     let spec = self.spec.functions[instance].clone();
                     let args = arguments.iter().map(|a| operand(*a)).collect::<Vec<_>>();
                     let continuation = self.block();
+
                     let entry =
                         self.routine(&function.routine, &spec, &args, Some(continuation))?;
+
                     let mut fallback = vec![];
                     if let Some(result) = result {
                         let id = values[result];
@@ -141,15 +151,20 @@ impl Inliner<'_> {
                                 ));
                             }
                         };
+
                         fallback.push(Operand::Literal(match t {
                             ScalarType::Bool => Literal::Bool(false),
                             ScalarType::I32 => Literal::I32(0),
                             ScalarType::U32 => Literal::U32(0),
                             ScalarType::F32 => Literal::F32(0),
+                            ScalarType::F16 => Literal::F16(0),
+                            ScalarType::BF16 => Literal::BF16(0),
                         }));
                     }
+
                     let continuing = self.block();
                     let header = &mut self.blocks[current.0 as usize];
+
                     header.merge = Some(Merge::Loop {
                         merge: continuation,
                         continuing,
@@ -165,12 +180,68 @@ impl Inliner<'_> {
                             arguments: fallback,
                         },
                     };
+
                     current = continuation;
                 } else {
                     let mapped = match i {
                         Instruction::Value { result, op } => {
                             let mut op = op.clone();
+
                             match &mut op {
+                                ValueOp::MatFill { shape, value } => {
+                                    for a in shape {
+                                        *a = operand(*a)
+                                    }
+
+                                    *value = operand(*value)
+                                }
+                                ValueOp::MatLoad { shape, view, .. } => {
+                                    for a in shape {
+                                        *a = operand(*a)
+                                    }
+
+                                    *view = operand(*view)
+                                }
+                                ValueOp::MatMulAdd { a, b, accumulator } => {
+                                    *a = operand(*a);
+                                    *b = operand(*b);
+                                    *accumulator = operand(*accumulator)
+                                }
+                                ValueOp::MemTile {
+                                    buffer,
+                                    shape,
+                                    strides,
+                                    ..
+                                } => {
+                                    *buffer = operand(*buffer);
+
+                                    for a in shape.iter_mut().chain(strides) {
+                                        *a = operand(*a)
+                                    }
+                                }
+                                ValueOp::TileSlice {
+                                    view,
+                                    origin,
+                                    shape,
+                                } => {
+                                    *view = operand(*view);
+
+                                    for a in origin.iter_mut().chain(shape) {
+                                        *a = operand(*a)
+                                    }
+                                }
+                                ValueOp::TileTranspose { view } => *view = operand(*view),
+                                ValueOp::TileLoad { view, index } => {
+                                    *view = operand(*view);
+
+                                    for a in index {
+                                        *a = operand(*a)
+                                    }
+                                }
+                                ValueOp::SubgroupShuffle { value, index } => {
+                                    *value = operand(*value);
+                                    *index = operand(*index)
+                                }
                                 ValueOp::Copy(a)
                                 | ValueOp::Unary { value: a, .. }
                                 | ValueOp::Cast { value: a, .. }
@@ -209,6 +280,33 @@ impl Inliner<'_> {
                             index: operand(*index),
                             value: operand(*value),
                         },
+                        Instruction::CopyElement {
+                            source,
+                            source_index,
+                            destination,
+                            destination_index,
+                        } => Instruction::CopyElement {
+                            source: operand(*source),
+                            source_index: operand(*source_index),
+                            destination: operand(*destination),
+                            destination_index: operand(*destination_index),
+                        },
+                        Instruction::MatStore { tile, view } => Instruction::MatStore {
+                            tile: operand(*tile),
+                            view: operand(*view),
+                        },
+                        Instruction::TileStore { view, index, value } => Instruction::TileStore {
+                            view: operand(*view),
+                            index: index.map(operand),
+                            value: operand(*value),
+                        },
+                        Instruction::TileCopy {
+                            source,
+                            destination,
+                        } => Instruction::TileCopy {
+                            source: operand(*source),
+                            destination: operand(*destination),
+                        },
                         Instruction::Barrier => Instruction::Barrier,
                         _ => unreachable!(),
                     };
@@ -217,6 +315,7 @@ impl Inliner<'_> {
             }
 
             let dst = &mut self.blocks[current.0 as usize];
+
             dst.merge = b.merge.map(|m| match m {
                 Merge::Selection { merge } => Merge::Selection {
                     merge: blocks[&merge],
@@ -248,6 +347,9 @@ impl Inliner<'_> {
                         Terminator::Return(v.map(operand))
                     }
                 }
+                Terminator::SwitchCap { .. } | Terminator::CompileError(_) => {
+                    return Err(CompileError("unpruned target terminator".into()));
+                }
                 Terminator::Unreachable => Terminator::Unreachable,
             };
         }
@@ -266,6 +368,7 @@ pub fn inline(module: &ValidatedModule, spec: &SpecializedKernel) -> Result<Vali
         value: 0,
         storage: 0,
     };
+
     i.header.parameters = kernel.routine.header.parameters.clone();
 
     let args = kernel

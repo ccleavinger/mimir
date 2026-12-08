@@ -4,7 +4,7 @@ use chumsky::prelude::*;
 use logos::Logos;
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use quote::quote;
-use syn::{Expr, Token, parse::Parser as _, punctuated::Punctuated};
+use syn::{parse::Parser as _, punctuated::Punctuated, Expr, Token};
 
 #[derive(Logos, Clone, Debug, PartialEq, Eq)]
 #[logos(skip r"[ \t\r\n]+")]
@@ -32,12 +32,14 @@ struct Lexeme {
 fn reconstruct(tokens: &[Lexeme], original: &[TokenTree]) -> TokenStream {
     tokens.iter().map(|t| original[t.index].clone()).collect()
 }
+
 fn expressions(tokens: TokenStream) -> syn::Result<Vec<Expr>> {
     Ok(Punctuated::<Expr, Token![,]>::parse_terminated
         .parse2(tokens)?
         .into_iter()
         .collect())
 }
+
 fn error(message: impl std::fmt::Display) -> syn::Error {
     syn::Error::new(proc_macro2::Span::call_site(), message.to_string())
 }
@@ -46,6 +48,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let original = input.into_iter().collect::<Vec<_>>();
     let mut source = String::new();
     let mut positions = std::collections::HashMap::new();
+
     for (i, tree) in original.iter().enumerate() {
         positions.insert(source.len(), i);
         match tree {
@@ -54,6 +57,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         }
         source.push(' ');
     }
+
     let tokens = Kind::lexer(&source)
         .spanned()
         .map(|(kind, span)| {
@@ -64,11 +68,14 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             })
         })
         .collect::<syn::Result<Vec<_>>>()?;
+
     let lt = any::<&[Lexeme], extra::Err<Rich<Lexeme>>>().filter(|t: &Lexeme| t.kind == Kind::Lt);
     let gt = any().filter(|t: &Lexeme| t.kind == Kind::Gt);
+
     let atom = any().filter(|t: &Lexeme| t.kind == Kind::Atom);
     let colon = any().filter(|t: &Lexeme| t.kind == Kind::Colon);
     let semi = any().filter(|t: &Lexeme| t.kind == Kind::Semi);
+
     let path = colon
         .then(colon)
         .or_not()
@@ -85,6 +92,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             }
             result
         });
+
     // Nested Rust generics are balanced here; parenthesized/braced expressions
     // remain opaque original token trees and are parsed by syn below.
     let generic = recursive(|nested| {
@@ -101,12 +109,15 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                     out
                 }))
     });
-    let tuning = lt
+
+    let constants = lt
         .ignore_then(generic.clone().repeated().collect::<Vec<_>>())
         .then_ignore(gt)
         .map(|v| v.into_iter().flatten().collect::<Vec<_>>());
+
     let open = lt.then(lt).then(lt).ignored();
     let close = gt.then(gt).then(gt).ignored();
+
     let angles = lt
         .then(generic.repeated().collect::<Vec<_>>())
         .then(gt)
@@ -116,19 +127,22 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
             out.push(b);
             out
         });
+
     let config = angles
         .or(close.not().ignore_then(any()).map(|t| vec![t]))
         .repeated()
         .collect::<Vec<_>>()
         .map(|v| v.into_iter().flatten().collect::<Vec<_>>());
     let suffix = open.ignore_then(config).then_ignore(close).then(atom);
+
     let launch = path
-        .then(tuning)
+        .then(constants)
         .then(suffix.clone())
-        .map(|((path, tuning), (config, args))| (path, tuning, config, args))
+        .map(|((path, constant_tokens), (config, args))| (path, constant_tokens, config, args))
         .or(path
             .then(suffix)
             .map(|(path, (config, args))| (path, vec![], config, args)));
+
     let parser = semi
         .not()
         .ignore_then(any())
@@ -139,7 +153,8 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         .or(launch.map(|launch| (vec![], launch)))
         .then_ignore(semi.or_not())
         .then_ignore(end());
-    let (context, (path, tuning, config, args)) = parser
+
+    let (context, (path, constant_tokens, config, args)) = parser
         .parse(tokens.as_slice())
         .into_result()
         .map_err(|errors| {
@@ -150,46 +165,78 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 .unwrap_or_else(proc_macro2::Span::call_site);
             syn::Error::new(
                 span,
-                "expected launch!([runtime, device;] kernel<tuning><<<grid, block>>>(arguments...))",
+                "expected launch!([runtime, device;] kernel<constants><<<grid, block>>>(arguments...))",
             )
         })?;
+
     let context = expressions(reconstruct(&context, &original))?;
     let kernel: syn::Path = syn::parse2(reconstruct(&path, &original))?;
     let config = expressions(reconstruct(&config, &original))?;
+
     let [grid, block] = config.as_slice() else {
         return Err(error(
             "launch configuration requires grid and block dimensions",
         ));
     };
-    let tuning = expressions(reconstruct(&tuning, &original))?;
+
+    let constant = expressions(reconstruct(&constant_tokens, &original))?;
+
     let TokenTree::Group(args) = &original[args.index] else {
         return Err(error("kernel arguments must be parenthesized"));
     };
+
     if args.delimiter() != Delimiter::Parenthesis {
         return Err(error("kernel arguments must be parenthesized"));
     }
+
     let args = expressions(args.stream())?;
+
     // No generated unsafe block: callers must explicitly acknowledge kernel
     // execution preconditions, just as with Device::launch.
     let runtime_binding =
         proc_macro2::Ident::new("__mimir_runtime", proc_macro2::Span::mixed_site());
+
     let device_binding = proc_macro2::Ident::new("__mimir_device", proc_macro2::Span::mixed_site());
+
     let arguments = quote! {&[#((#args).as_argument()),*]};
-    match context.as_slice() {
-        [] => Ok(
-            quote! {{use ::mimir::AsArgument as _;::mimir::launch_default(#kernel,&[#(#tuning),*],#grid,#block,#arguments)}},
+
+    let constant_values =
+        proc_macro2::Ident::new("__mimir_constant_values", proc_macro2::Span::mixed_site());
+    let constant_results =
+        proc_macro2::Ident::new("__mimir_constant_results", proc_macro2::Span::mixed_site());
+    let constant_len = constant.len();
+    let (context, call) = match context.as_slice() {
+        [] => (
+            quote! {},
+            quote! {::mimir::launch_default(#kernel,&#constant_values,#grid,#block,#arguments)},
         ),
-        [device] => Ok(
-            quote! {{use ::mimir::AsArgument as _;let #device_binding=&(#device);::mimir::launch_on_default(#device_binding,#kernel,&[#(#tuning),*],#grid,#block,#arguments)}},
+        [device] => (
+            quote! {let #device_binding=&(#device);},
+            quote! {::mimir::launch_on_default(#device_binding,#kernel,&#constant_values,#grid,#block,#arguments)},
         ),
-        [runtime, device] => Ok(quote! {{
-            use ::mimir::AsArgument as _;let #runtime_binding=&(#runtime);let #device_binding=&(#device);
-            #runtime_binding.launch(#device_binding,#kernel,&[#(#tuning),*],#grid,#block,#arguments)
-        }}),
-        _ => Err(error(
-            "launch accepts no context, a device, or runtime and device before ';'",
-        )),
-    }
+        [runtime, device] => (
+            quote! {let #runtime_binding=&(#runtime);let #device_binding=&(#device);},
+            quote! {#runtime_binding.launch(#device_binding,#kernel,&#constant_values,#grid,#block,#arguments)},
+        ),
+        _ => {
+            return Err(error(
+                "launch accepts no context, a device, or runtime and device before ';'",
+            ));
+        }
+    };
+
+    Ok(quote! {{
+        use ::mimir::AsArgument as _;
+        #context
+        let #constant_results:[::core::result::Result<u32,::mimir::LaunchError>;#constant_len]=[
+            #(::core::convert::TryInto::<u32>::try_into(#constant).map_err(|_|::mimir::LaunchError::Execution(::mimir::ExecutionError::new(::std::format!("kernel constant value `{}` must fit the GPU u32 range",::core::stringify!(#constant)))))),*
+        ];
+        let mut #constant_values=[0u32;#constant_len];
+        match ::core::iter::IntoIterator::into_iter(#constant_results).zip(#constant_values.iter_mut()).try_for_each(|(value,target)|{*target=value?;::core::result::Result::<(),::mimir::LaunchError>::Ok(())}) {
+            ::core::result::Result::Ok(())=>#call,
+            ::core::result::Result::Err(error)=>::core::result::Result::Err(error),
+        }
+    }})
 }
 
 #[cfg(test)]
@@ -198,6 +245,7 @@ mod tests {
     fn parses(source: &str) -> bool {
         expand(source.parse().unwrap()).is_ok()
     }
+
     #[test]
     fn parses_cuda_envelopes_and_nested_rust() {
         for source in [
@@ -212,6 +260,7 @@ mod tests {
             assert!(parses(source), "{source}");
         }
     }
+
     #[test]
     fn rejects_malformed_envelopes() {
         for source in [

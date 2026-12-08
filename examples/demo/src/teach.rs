@@ -39,12 +39,12 @@ fn dense(
     w: &[f32],
     b: &[f32],
     y: &mut [f32],
-    inputs: i32,
-    outputs: i32,
-    count: i32,
+    inputs: usize,
+    outputs: usize,
+    count: usize,
     relu: bool,
 ) {
-    let i = (block_idx.x * block_dim.x + thread_idx.x) as i32;
+    let i = (block_idx.x * block_dim.x + thread_idx.x) as usize;
     if i < count {
         let row = i / outputs;
         let col = i % outputs;
@@ -60,8 +60,8 @@ fn dense(
 }
 
 #[mimir_global]
-fn softmax_gradient(logits: &[f32], labels: &[i32], grad: &mut [f32], batch: i32, classes: i32) {
-    let row = (block_idx.x * block_dim.x + thread_idx.x) as i32;
+fn softmax_gradient(logits: &[f32], labels: &[i32], grad: &mut [f32], batch: usize, classes: usize) {
+    let row = (block_idx.x * block_dim.x + thread_idx.x) as usize;
     if row < batch {
         let mut largest = logits[row * classes];
         for c in 1..classes {
@@ -73,7 +73,7 @@ fn softmax_gradient(logits: &[f32], labels: &[i32], grad: &mut [f32], batch: i32
         }
         for c in 0..classes {
             let mut v = exp(logits[row * classes + c] - largest) / total;
-            if c == labels[row] {
+            if c == labels[row] as usize {
                 v -= 1.0;
             }
             grad[row * classes + c] = v / batch as f32;
@@ -87,10 +87,10 @@ fn backward(
     weights: &[f32],
     hidden: &[f32],
     previous: &mut [f32],
-    classes: i32,
-    count: i32,
+    classes: usize,
+    count: usize,
 ) {
-    let i = (block_idx.x * block_dim.x + thread_idx.x) as i32;
+    let i = (block_idx.x * block_dim.x + thread_idx.x) as usize;
     if i < count {
         let row = i / 64;
         let col = i % 64;
@@ -111,11 +111,11 @@ fn gradients(
     grad: &[f32],
     dw: &mut [f32],
     db: &mut [f32],
-    inputs: i32,
-    outputs: i32,
-    batch: i32,
+    inputs: usize,
+    outputs: usize,
+    batch: usize,
 ) {
-    let i = (block_idx.x * block_dim.x + thread_idx.x) as i32;
+    let i = (block_idx.x * block_dim.x + thread_idx.x) as usize;
     if i < inputs * outputs {
         let row = i / outputs;
         let col = i % outputs;
@@ -140,12 +140,12 @@ fn update(
     g: &[f32],
     mean: &mut [f32],
     variance: &mut [f32],
-    count: i32,
+    count: usize,
     lr: f32,
     c1: f32,
     c2: f32,
 ) {
-    let i = (block_idx.x * block_dim.x + thread_idx.x) as i32;
+    let i = (block_idx.x * block_dim.x + thread_idx.x) as usize;
     if i < count {
         let v = g[i];
         let m = 0.9 * mean[i] + 0.1 * v;
@@ -176,7 +176,7 @@ impl Adam {
         let lr = if epoch < 75 { 0.001f32 } else { 0.0003 };
         // Each invocation writes one distinct parameter and its optimizer state.
         unsafe {
-            launch!(update<<<[(n as u32).div_ceil(128),1,1],[128,1,1]>>>(w,&self.grad,&self.mean,&self.variance,n as i32,lr,1.0-0.9f32.powi(epoch as i32+1),1.0-0.999f32.powi(epoch as i32+1)))?;
+            launch!(update<<<[(n as u32).div_ceil(128),1,1],[128,1,1]>>>(w,&self.grad,&self.mean,&self.variance,n as u32,lr,1.0-0.9f32.powi(epoch as i32+1),1.0-0.999f32.powi(epoch as i32+1)))?;
         }
         Ok(())
     }
@@ -193,8 +193,8 @@ impl Classifier {
         let classes = self.names.len();
         // Fixed, validated shapes; each invocation owns one output neuron.
         unsafe {
-            launch!(dense<<<[((batch*HIDDEN) as u32).div_ceil(128),1,1],[128,1,1]>>>(x,&self.w1,&self.b1,hidden,INPUT as i32,HIDDEN as i32,(batch*HIDDEN) as i32,true))?;
-            launch!(dense<<<[((batch*classes) as u32).div_ceil(128),1,1],[128,1,1]>>>(hidden,&self.w2,&self.b2,out,HIDDEN as i32,classes as i32,(batch*classes) as i32,false))?;
+            launch!(dense<<<[((batch*HIDDEN) as u32).div_ceil(128),1,1],[128,1,1]>>>(x,&self.w1,&self.b1,hidden,INPUT as u32,HIDDEN as u32,(batch*HIDDEN) as u32,true))?;
+            launch!(dense<<<[((batch*classes) as u32).div_ceil(128),1,1],[128,1,1]>>>(hidden,&self.w2,&self.b2,out,HIDDEN as u32,classes as u32,(batch*classes) as u32,false))?;
         }
         Ok(())
     }
@@ -347,10 +347,10 @@ fn train(args: &Value) -> Result<Value, Error> {
         // The forward buffers and gradient buffers are distinct. Parameter updates happen
         // after both layers' gradients are computed using the unchanged forward weights.
         unsafe {
-            launch!(softmax_gradient<<<[(batch as u32).div_ceil(64),1,1],[64,1,1]>>>(&output,&labels,&grad,batch as i32,classes as i32))?;
-            launch!(backward<<<[((batch*HIDDEN) as u32).div_ceil(128),1,1],[128,1,1]>>>(&grad,&model.w2,&hidden,&previous,classes as i32,(batch*HIDDEN) as i32))?;
-            launch!(gradients<<<[((INPUT*HIDDEN) as u32).div_ceil(128),1,1],[128,1,1]>>>(&x,&previous,&w1.grad,&b1.grad,INPUT as i32,HIDDEN as i32,batch as i32))?;
-            launch!(gradients<<<[((HIDDEN*classes) as u32).div_ceil(128),1,1],[128,1,1]>>>(&hidden,&grad,&w2.grad,&b2.grad,HIDDEN as i32,classes as i32,batch as i32))?;
+            launch!(softmax_gradient<<<[(batch as u32).div_ceil(64),1,1],[64,1,1]>>>(&output,&labels,&grad,batch as u32,classes as u32))?;
+            launch!(backward<<<[((batch*HIDDEN) as u32).div_ceil(128),1,1],[128,1,1]>>>(&grad,&model.w2,&hidden,&previous,classes as u32,(batch*HIDDEN) as u32))?;
+            launch!(gradients<<<[((INPUT*HIDDEN) as u32).div_ceil(128),1,1],[128,1,1]>>>(&x,&previous,&w1.grad,&b1.grad,INPUT as u32,HIDDEN as u32,batch as u32))?;
+            launch!(gradients<<<[((HIDDEN*classes) as u32).div_ceil(128),1,1],[128,1,1]>>>(&hidden,&grad,&w2.grad,&b2.grad,HIDDEN as u32,classes as u32,batch as u32))?;
         }
         w1.step(&model.w1, epoch)?;
         b1.step(&model.b1, epoch)?;

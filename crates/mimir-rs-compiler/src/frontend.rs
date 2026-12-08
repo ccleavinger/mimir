@@ -3,31 +3,40 @@ use crate::SourceFunction;
 use mimir_ast::*;
 use std::collections::BTreeMap;
 use syn::{spanned::Spanned, *};
+
 type Result<T> = syn::Result<T>;
+
 fn ty(t: &Type) -> Result<PrimitiveTy> {
     if let Type::Path(t) = t {
         match t.path.get_ident().map(|x| x.to_string()).as_deref() {
-            Some("u32") => return Ok(PrimitiveTy::Uint32),
+            Some("u32" | "usize") => return Ok(PrimitiveTy::Uint32),
             Some("i32") => return Ok(PrimitiveTy::Int32),
             Some("f32") => return Ok(PrimitiveTy::Float32),
+            Some("f16" | "F16") => return Ok(PrimitiveTy::Float16),
+            Some("bf16" | "BF16") => return Ok(PrimitiveTy::BFloat16),
             Some("bool") => return Ok(PrimitiveTy::Bool),
             _ => {}
         }
     }
-    Err(syn::Error::new(t.span(), "expected u32, i32, f32 or bool"))
+    Err(syn::Error::new(
+        t.span(),
+        "expected usize/u32, i32, f32, F16, BF16 or bool",
+    ))
 }
 
 pub fn parse_kernel(f: &ItemFn) -> Result<MimirKernelAst> {
     parse_kernel_source(&SourceFunction::from(f))
 }
 pub fn parse_kernel_source(f: &SourceFunction) -> Result<MimirKernelAst> {
-    parse_with(f, BTreeMap::new())
+    parse_with(f, BTreeMap::new(), &BTreeMap::new())
 }
 fn parse_with(
     f: &SourceFunction,
     functions: BTreeMap<String, (u32, Vec<KernelParamTy>, PrimitiveTy)>,
+    source_signatures: &BTreeMap<String, crate::index_types::Signature>,
 ) -> Result<MimirKernelAst> {
-    let source = crate::syntax::parse(f.body.clone())?;
+    let mut source = crate::syntax::parse(f.body.clone())?;
+    crate::index_types::check(f, &mut source, source_signatures)?;
     let mut p = crate::resolve::Resolver {
         source,
         names: BTreeMap::new(),
@@ -41,11 +50,14 @@ fn parse_with(
         let GenericParam::Const(c) = g else {
             return Err(syn::Error::new(
                 g.span(),
-                "only u32 const generics are supported",
+                "only usize/u32 const generics are supported",
             ));
         };
         if ty(&c.ty)? != PrimitiveTy::Uint32 {
-            return Err(syn::Error::new(c.span(), "const generics must be u32"));
+            return Err(syn::Error::new(
+                c.span(),
+                "const generics must be usize or u32",
+            ));
         }
         p.generics.insert(
             c.ident.to_string(),
@@ -80,8 +92,10 @@ fn parse_with(
         p.types.insert(
             binding.id,
             match param_ty {
-                KernelParamTy::Scalar(t) => t,
-                KernelParamTy::Buffer { element, .. } => element,
+                KernelParamTy::Scalar(t) => crate::resolve::ResolvedTy::Scalar(t),
+                KernelParamTy::Buffer { element, access } => {
+                    crate::resolve::ResolvedTy::Buffer { element, access }
+                }
             },
         );
         parameters.push(KernelParameter {
@@ -149,9 +163,19 @@ pub fn compile_module_sources(items: &[(SourceFunction, bool)]) -> Result<mimir_
             }
         }
     }
+    let source_signatures = items
+        .iter()
+        .filter(|(_, kernel)| !*kernel)
+        .map(|(f, _)| {
+            (
+                f.sig.ident.to_string(),
+                crate::index_types::Signature::new(f),
+            )
+        })
+        .collect();
     let mut module = mimir_ir::flat::Module::default();
     for (f, kernel) in items {
-        let ast = parse_with(f, signatures.clone())?;
+        let ast = parse_with(f, signatures.clone(), &source_signatures)?;
         if *kernel {
             if !matches!(f.sig.output, ReturnType::Default) {
                 return Err(syn::Error::new(
@@ -159,14 +183,10 @@ pub fn compile_module_sources(items: &[(SourceFunction, bool)]) -> Result<mimir_
                     "kernels cannot return values",
                 ));
             }
-            let ast = ast
-                .validate()
-                .map_err(|e| syn::Error::new(f.sig.span(), e.to_string()))?;
-            module.kernels.extend(
-                ast.to_ir()
-                    .map_err(|e| syn::Error::new(f.sig.span(), e.to_string()))?
-                    .kernels,
-            );
+            let ast = ast.validate().map_err(|e| f.error(e.span, e.message))?;
+            module
+                .kernels
+                .extend(ast.to_ir().map_err(|e| f.error(e.span, e.message))?.kernels);
         } else {
             let (id, _, returns) = signatures[&f.sig.ident.to_string()].clone();
             let function = MimirFunctionAst {
@@ -174,12 +194,10 @@ pub fn compile_module_sources(items: &[(SourceFunction, bool)]) -> Result<mimir_
                 returns,
             }
             .validate()
-            .map_err(|e| syn::Error::new(f.sig.span(), e.to_string()))?;
-            module.functions.push(
-                function
-                    .to_ir(id)
-                    .map_err(|e| syn::Error::new(f.sig.span(), e.to_string()))?,
-            );
+            .map_err(|e| f.error(e.span, e.message))?;
+            module
+                .functions
+                .push(function.to_ir(id).map_err(|e| f.error(e.span, e.message))?);
         }
     }
     module.clone().validate().map_err(|e| {

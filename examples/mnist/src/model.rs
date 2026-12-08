@@ -1,15 +1,19 @@
 //! Shared GPU inference used by the trainer and the demo. Version 1 remains readable.
 use mimir::{launch, mimir_global, GpuArray};
 use serde_json::{json, Value};
+
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
 pub const INPUT: usize = 784;
 pub const OUTPUT: usize = 10;
+
 pub struct Layer {
     pub inputs: usize,
     pub outputs: usize,
     pub weights: GpuArray<f32>,
     pub bias: GpuArray<f32>,
 }
+
 pub struct Model {
     pub layers: Vec<Layer>,
 }
@@ -20,12 +24,12 @@ fn dense(
     weights: &[f32],
     bias: &[f32],
     output: &mut [f32],
-    inputs: i32,
-    outputs: i32,
-    count: i32,
+    inputs: usize,
+    outputs: usize,
+    count: usize,
     relu: bool,
 ) {
-    let i = (block_idx.x * block_dim.x + thread_idx.x) as i32;
+    let i = (block_idx.x * block_dim.x + thread_idx.x) as usize;
     if i < count {
         let col = i % outputs;
         let row = i / outputs;
@@ -118,7 +122,23 @@ impl Model {
             let output = GpuArray::from_slice(&vec![0.0f32; count])?;
             // Each invocation owns one output; dimensions and buffers are checked above.
             unsafe {
-                launch!(dense<<<[(count as u32).div_ceil(128),1,1],[128,1,1]>>>(activations.last().unwrap(),&l.weights,&l.bias,&output,l.inputs as i32,l.outputs as i32,count as i32,index+1<self.layers.len()))?;
+                launch! {
+                    dense<<<
+                        [(count as u32).div_ceil(128),
+                        1,
+                        1],
+                        [128,1,1]
+                    >>>(
+                        activations.last().unwrap(),
+                        &l.weights,
+                        &l.bias,
+                        &output,
+                        l.inputs as u32,
+                        l.outputs as u32,
+                        count as u32,
+                        (index + 1) < self.layers.len()
+                    )
+                }?;
             }
             activations.push(output);
         }
@@ -146,22 +166,41 @@ mod tests {
             .unwrap()
             .to_string()
             .contains("unsupported"));
-        let mut value = json!({"format_version":2,"layers":[
-            {"inputs":784,"outputs":2,"weights":vec![0.0f32;1568],"bias":[0.0,0.0]},
-            {"inputs":3,"outputs":10,"weights":vec![0.0f32;30],"bias":vec![0.0f32;10]}]});
+        let mut value = json!({
+            "format_version":2,
+            "layers":[
+                {
+                    "inputs": 784,
+                    "outputs": 2,
+                    "weights": vec![0.0f32;1568],
+                    "bias": [0.0, 0.0]
+                },
+                {
+                    "inputs": 3,
+                    "outputs": 10,
+                    "weights": vec![0.0f32; 30],
+                    "bias": vec![0.0f32; 10]
+                }
+            ]
+        });
+
         assert!(Model::from_value(&value)
             .err()
             .unwrap()
             .to_string()
             .contains("disconnected"));
+
         value["layers"][1]["inputs"] = json!(2);
+
         assert!(Model::from_value(&value)
             .err()
             .unwrap()
             .to_string()
             .contains("expected 20 parameters"));
+
         value["layers"][1]["weights"] = json!(vec![0.0f32; 20]);
         value["layers"][1]["weights"][0] = json!(1e100);
+
         assert!(Model::from_value(&value)
             .err()
             .unwrap()

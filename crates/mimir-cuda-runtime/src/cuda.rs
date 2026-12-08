@@ -14,7 +14,7 @@ use std::{
 };
 
 fn err(message: impl Into<String>) -> ExecutionError {
-    ExecutionError(format!("CUDA {}", message.into()))
+    ExecutionError::new(format!("CUDA {}", message.into()))
 }
 
 struct Context {
@@ -160,6 +160,7 @@ pub struct CudaDevice {
     hardware: HardwareInfo,
     name: String,
     target: String,
+    capabilities: mimir_runtime_core::DeviceCapabilities,
     limits: Limits,
     context: Arc<Context>,
     state: Mutex<State>,
@@ -266,6 +267,18 @@ fn discover_with(driver: Arc<Driver>) -> ExecutionResult<Vec<Arc<dyn DeviceBacke
             hardware,
             name,
             target: format!("cuda:driver{version}:device{ordinal}:sm{major}{minor}"),
+            capabilities: mimir_runtime_core::DeviceCapabilities {
+                backend: mimir_runtime_core::BackendCapabilities::Cuda(
+                    mimir_runtime_core::CudaCapabilities {
+                        compute_capability: [major, minor],
+                        driver_version: version,
+                        emitted_ptx: [6, 0],
+                    },
+                ),
+                software_low_precision: true,
+                native_matrix_implemented: false,
+                native_async_tiles_implemented: false,
+            },
             limits,
             context,
             state: Mutex::new(State {
@@ -344,9 +357,64 @@ impl CudaDevice {
         Ok(native)
     }
 
+    fn check_launch_limits(&self, launch: &Launch<'_>) -> ExecutionResult<u64> {
+        launch.validate_device(self)?;
+        let grid = launch.grid();
+        let block = launch.workgroup();
+        let threads = block.iter().map(|n| *n as u64).product::<u64>(); // checked by Launch
+        if threads > u64::from(self.limits.threads)
+            || (0..3).any(|i| block[i] > self.limits.block[i] || grid[i] > self.limits.grid[i])
+        {
+            return Err(err("launch exceeds device dimensions")
+                .with_kind(mimir_runtime_core::ExecutionErrorKind::ResourceExhausted));
+        }
+        launch
+            .specialized()
+            .kernel
+            .check_allocation_limits(u64::MAX, u64::from(self.limits.shared))
+            .map_err(|e| {
+                err(e.to_string())
+                    .with_kind(mimir_runtime_core::ExecutionErrorKind::ResourceExhausted)
+            })?;
+        if matches!(
+            launch.preference(),
+            mimir_runtime_core::LoweringPreference::RequireNativeMatrix
+                | mimir_runtime_core::LoweringPreference::RequireDistributedMatrix
+        ) {
+            return Err(err("the requested matrix lowering is unavailable on CUDA")
+                .with_kind(mimir_runtime_core::ExecutionErrorKind::Unsupported));
+        }
+        Ok(threads)
+    }
+
+    fn prepare_kernel(
+        &self,
+        state: &mut State,
+        launch: &Launch<'_>,
+        threads: u64,
+    ) -> ExecutionResult<mimir_ir::flat::VariantKey> {
+        let key = launch.variant_key(
+            self.target.as_bytes(),
+            concat!("mimir.ptx.v2:ptx6.0:sm50:abi2:", env!("CARGO_PKG_VERSION")).as_bytes(),
+        );
+        if let std::collections::hash_map::Entry::Vacant(entry) = state.kernels.entry(key) {
+            entry.insert(self.compile(launch)?);
+        }
+        let kernel = &state.kernels[&key];
+        if threads > u64::from(kernel.max_threads) || kernel.shared_bytes > self.limits.shared {
+            return Err(err("launch exceeds compiled kernel resource limits")
+                .with_kind(mimir_runtime_core::ExecutionErrorKind::ResourceExhausted));
+        }
+        Ok(key)
+    }
+
     fn compile(&self, launch: &Launch<'_>) -> ExecutionResult<CompiledKernel> {
-        let ptx = mimir_codegen_ptx::compile(launch.kernel().ir(), launch.specialized())
-            .map_err(|e| err(e.to_string()))?;
+        let ptx = mimir_codegen_ptx::compile(launch.execution_kernel().ir(), launch.specialized())
+            .map_err(|e| {
+                ExecutionError::new(e.to_string())
+                    .with_kind(mimir_runtime_core::ExecutionErrorKind::Compiler)
+                    .with_source(e)
+            })?;
         let ptx = CString::new(ptx).map_err(|e| err(e.to_string()))?;
         let driver = &self.context.driver;
         let mut module = ptr::null_mut();
@@ -364,12 +432,18 @@ impl CudaDevice {
             )
         };
         if let Err(error) = driver.check(status, "cuModuleLoadDataEx") {
+            if error.kind == mimir_runtime_core::ExecutionErrorKind::DeviceLost {
+                return Err(error);
+            }
             let end = log.iter().position(|b| *b == 0).unwrap_or(log.len());
-            return Err(ExecutionError(format!(
+            let mut failure = ExecutionError::new(format!(
                 "{}; PTX JIT log: {}",
-                error.0,
+                error.message(),
                 String::from_utf8_lossy(&log[..end])
-            )));
+            ))
+            .with_kind(mimir_runtime_core::ExecutionErrorKind::Compiler);
+            failure.backend = error.backend.clone();
+            return Err(failure.with_source(error));
         }
         let mut compiled = CompiledKernel {
             context: self.context.clone(),
@@ -425,6 +499,10 @@ impl DeviceBackend for CudaDevice {
         200
     }
 
+    fn capabilities(&self) -> mimir_runtime_core::DeviceCapabilities {
+        self.capabilities.clone()
+    }
+
     fn hardware_info(&self) -> HardwareInfo {
         self.hardware.clone()
     }
@@ -435,10 +513,8 @@ impl DeviceBackend for CudaDevice {
         values: &[u32],
     ) -> ExecutionResult<Arc<dyn BufferBackend>> {
         validate_buffer_values(element, values)?;
-        let bytes = values
-            .len()
-            .checked_mul(4)
-            .ok_or_else(|| err("buffer size overflow"))?;
+        let encoded = mimir_runtime_core::encode_buffer(element, values)?;
+        let bytes = encoded.len();
         let allocation = {
             let _state = self
                 .state
@@ -457,7 +533,7 @@ impl DeviceBackend for CudaDevice {
                     bytes,
                 };
                 driver.check(
-                    unsafe { (driver.copy_to_device)(pointer, values.as_ptr().cast(), bytes) },
+                    unsafe { (driver.copy_to_device)(pointer, encoded.as_ptr().cast(), bytes) },
                     "cuMemcpyHtoD_v2",
                 )?;
                 // A pageable host upload may return after staging but before
@@ -485,7 +561,7 @@ impl DeviceBackend for CudaDevice {
             .lock()
             .map_err(|_| err("device mutex poisoned"))?;
         self.context.with_current(|| {
-            let mut values = vec![0u32; buffer.length];
+            let mut values = vec![0u8; buffer.allocation.bytes];
             self.context.driver.check(
                 unsafe {
                     (self.context.driver.copy_to_host)(
@@ -496,25 +572,45 @@ impl DeviceBackend for CudaDevice {
                 },
                 "cuMemcpyDtoH_v2",
             )?;
-            Ok(values)
+            mimir_runtime_core::decode_buffer(buffer.element, buffer.length, &values)
         })
     }
 
+    fn inspect(&self, launch: &Launch<'_>) -> Option<mimir_runtime_core::KernelLoweringPlan> {
+        Some(mimir_runtime_core::baseline_lowering_plan(
+            launch, "cuda", false,
+        ))
+    }
+
+    fn prepare(
+        &self,
+        launch: &Launch<'_>,
+    ) -> ExecutionResult<Option<mimir_runtime_core::KernelLoweringPlan>> {
+        let threads = self.check_launch_limits(launch)?;
+        self.pack_arguments(launch)?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| err("device mutex poisoned"))?;
+        self.context
+            .with_current(|| self.prepare_kernel(&mut state, launch, threads).map(|_| ()))?;
+        Ok(self.inspect(launch))
+    }
+
     unsafe fn launch(&self, launch: &Launch<'_>) -> ExecutionResult<()> {
-        launch.validate_device(self)?;
-        let grid = launch.grid();
-        let block = launch.workgroup();
-        let threads = block.iter().map(|n| *n as u64).product::<u64>(); // checked by Launch
-        if threads > u64::from(self.limits.threads)
-            || (0..3).any(|i| block[i] > self.limits.block[i] || grid[i] > self.limits.grid[i])
-        {
-            return Err(err("launch exceeds device dimensions"));
-        }
-        launch
-            .specialized()
-            .kernel
-            .check_allocation_limits(u64::MAX, u64::from(self.limits.shared))
-            .map_err(|e| err(e.to_string()))?;
+        self.run(launch, false).map(|_| ())
+    }
+
+    unsafe fn launch_timed(
+        &self,
+        launch: &Launch<'_>,
+    ) -> ExecutionResult<Option<std::time::Duration>> {
+        self.run(launch, true)
+    }
+}
+
+impl CudaDevice {
+    fn pack_arguments(&self, launch: &Launch<'_>) -> ExecutionResult<Vec<PackedArgument>> {
         let mut arguments = Vec::with_capacity(launch.arguments().len());
         let mut parameter_bytes = 0usize;
         for argument in launch.arguments() {
@@ -523,6 +619,7 @@ impl DeviceBackend for CudaDevice {
                     Literal::Bool(v) => u32::from(*v),
                     Literal::I32(v) => *v as u32,
                     Literal::U32(v) | Literal::F32(v) => *v,
+                    Literal::F16(v) | Literal::BF16(v) => *v as u32,
                 }),
                 Argument::Buffer(buffer) => {
                     PackedArgument::Buffer(self.native_buffer(*buffer)?.allocation.pointer)
@@ -541,26 +638,30 @@ impl DeviceBackend for CudaDevice {
         }
         // Conservative ABI limit valid on every supported (sm_50+) architecture.
         if parameter_bytes > 4096 {
-            return Err(err(
-                "kernel parameters exceed the supported 4096-byte limit",
-            ));
+            return Err(
+                err("kernel parameters exceed the supported 4096-byte limit")
+                    .with_kind(mimir_runtime_core::ExecutionErrorKind::ResourceExhausted),
+            );
         }
+        Ok(arguments)
+    }
+
+    fn run(
+        &self,
+        launch: &Launch<'_>,
+        timed: bool,
+    ) -> ExecutionResult<Option<std::time::Duration>> {
+        let threads = self.check_launch_limits(launch)?;
+        let grid = launch.grid();
+        let block = launch.workgroup();
+        let mut arguments = self.pack_arguments(launch)?;
         let mut state = self
             .state
             .lock()
             .map_err(|_| err("device mutex poisoned"))?;
-        self.context.with_current(|| {
-            let key = launch.specialized().variant_key(
-                self.target.as_bytes(),
-                concat!("mimir.ptx.v1:ptx6.0:sm50:abi1:", env!("CARGO_PKG_VERSION")).as_bytes(),
-            );
-            if let std::collections::hash_map::Entry::Vacant(entry) = state.kernels.entry(key) {
-                entry.insert(self.compile(launch)?);
-            }
+        let result = self.context.with_current(|| {
+            let key = self.prepare_kernel(&mut state, launch, threads)?;
             let kernel = &state.kernels[&key];
-            if threads > u64::from(kernel.max_threads) || kernel.shared_bytes > self.limits.shared {
-                return Err(err("launch exceeds compiled kernel resource limits"));
-            }
             let mut parameters: Vec<*mut c_void> = arguments
                 .iter_mut()
                 .map(|argument| match argument {
@@ -574,6 +675,14 @@ impl DeviceBackend for CudaDevice {
                 parameters.as_mut_ptr()
             };
             let driver = &self.context.driver;
+            let events = if timed {
+                driver
+                    .events
+                    .map(|api| EventPair::new(driver, api, state.stream.raw))
+                    .transpose()?
+            } else {
+                None
+            };
             let launched = driver.check(
                 unsafe {
                     (driver.launch)(
@@ -592,6 +701,13 @@ impl DeviceBackend for CudaDevice {
                 },
                 "cuLaunchKernel",
             );
+            let recorded = match (&events, &launched) {
+                (Some(events), Ok(())) => driver.check(
+                    unsafe { (events.api.record)(events.end, state.stream.raw) },
+                    "cuEventRecord(end)",
+                ),
+                _ => Ok(()),
+            };
             let synced = driver.check(
                 unsafe { (driver.stream_sync)(state.stream.raw) },
                 "cuStreamSynchronize",
@@ -601,8 +717,82 @@ impl DeviceBackend for CudaDevice {
                     (driver.context_sync)();
                 }
             }
-            launched.and(synced)
-        })
+            launched.and(recorded).and(synced)?;
+            events
+                .map(|events| events.elapsed(driver))
+                .transpose()
+                .map(Option::flatten)
+        });
+        drop(state);
+        if result.is_ok() {
+            let key = launch.variant_key(
+                self.target.as_bytes(),
+                concat!("mimir.ptx.v2:ptx6.0:sm50:abi2:", env!("CARGO_PKG_VERSION")).as_bytes(),
+            );
+            if !self.id.needs_fallback_report(&key) {
+                return result;
+            }
+            self.id
+                .report_fallback(mimir_runtime_core::FallbackDiagnostic {
+                    kernel: launch.kernel().semantic_hash(),
+                    variant: key,
+                    backend: "cuda",
+                    device: self.name.clone(),
+                    reasons: self.inspect(launch).unwrap().reasons,
+                });
+        }
+        result
+    }
+}
+
+// Created and destroyed while the owning CUDA context is current.
+struct EventPair {
+    api: EventApi,
+    start: Handle,
+    end: Handle,
+}
+
+impl EventPair {
+    fn new(driver: &Driver, api: EventApi, stream: Handle) -> ExecutionResult<Self> {
+        let mut events = Self {
+            api,
+            start: ptr::null_mut(),
+            end: ptr::null_mut(),
+        };
+        driver.check(
+            unsafe { (api.create)(&mut events.start, 0) },
+            "cuEventCreate(start)",
+        )?;
+        driver.check(
+            unsafe { (api.create)(&mut events.end, 0) },
+            "cuEventCreate(end)",
+        )?;
+        driver.check(
+            unsafe { (api.record)(events.start, stream) },
+            "cuEventRecord(start)",
+        )?;
+        Ok(events)
+    }
+
+    fn elapsed(&self, driver: &Driver) -> ExecutionResult<Option<std::time::Duration>> {
+        let mut milliseconds = 0.0f32;
+        driver.check(
+            unsafe { (self.api.elapsed)(&mut milliseconds, self.start, self.end) },
+            "cuEventElapsedTime",
+        )?;
+        Ok(std::time::Duration::try_from_secs_f64(f64::from(milliseconds) * 1e-3).ok())
+    }
+}
+
+impl Drop for EventPair {
+    fn drop(&mut self) {
+        for event in [self.start, self.end] {
+            if !event.is_null() {
+                unsafe {
+                    (self.api.destroy)(event);
+                }
+            }
+        }
     }
 }
 
@@ -628,6 +818,3 @@ impl BufferBackend for CudaBuffer {
         self.length
     }
 }
-
-#[cfg(test)]
-mod tests;

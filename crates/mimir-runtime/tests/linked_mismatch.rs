@@ -2,7 +2,7 @@ use mimir_runtime::*;
 #[linkme::distributed_slice(LINKED_MODULES)]
 static INVALID: LinkedModule = LinkedModule {
     hashes: &[KernelHash([7; 32])],
-    bytes: b"MIMIRIR\0\x01\0\0\0\0\0",
+    bytes: b"MIMIRIR\0\x07\0\0\0\0\0",
 };
 #[test]
 fn linked_hashes_are_verified_against_ir() {

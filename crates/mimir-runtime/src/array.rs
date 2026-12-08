@@ -79,7 +79,7 @@ impl<T: GpuScalar> TryFrom<Buffer> for GpuArray<T> {
 
     fn try_from(buffer: Buffer) -> ExecutionResult<Self> {
         if buffer.element_type() != T::TYPE {
-            return Err(ExecutionError(
+            return Err(ExecutionError::new(
                 "array element type does not match buffer".into(),
             ));
         }

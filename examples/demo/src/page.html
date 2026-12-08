@@ -13,7 +13,7 @@
 </style>
 </head>
 <body>
-<header><div><div class="runes" aria-hidden="true">ᛗ ᛁ ᛗ ᛁ ᚱ</div><h1>Mimir</h1><p>One kernel language. Two GPU backends.</p></div><div><label for="target">Run on</label><select id="target"><!-- targets --></select><button hx-get="/run/0/status" hx-target="#status">Refresh status</button></div></header>
+<header><div><div class="runes" aria-hidden="true">ᛗ ᛁ ᛗ ᛁ ᚱ</div><h1>Mimir</h1><p>One kernel language. Thousands of devices.</p></div><div><label for="target">Run on</label><select id="target"><!-- targets --></select><button hx-get="/run/0/status" hx-target="#status">Refresh status</button></div></header>
 <div id="status" class="status" role="status" aria-live="polite" hx-get="/run/0/status" hx-trigger="load, every 10s">Connecting…</div>
 <nav role="tablist" aria-label="Demos">
 <button id="tab-mnist" role="tab" aria-selected="false" aria-controls="mnist" tabindex="-1">MNIST drawing</button>

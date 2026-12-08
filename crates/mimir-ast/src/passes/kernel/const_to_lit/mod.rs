@@ -279,6 +279,9 @@ impl KernelAstPass for ConstToLitPass {
                 }
             },
             ConstExpr::Cast { value, to } => {
+                if matches!(to, PrimitiveTy::Float16 | PrimitiveTy::BFloat16) {
+                    return Ok(None);
+                }
                 if let Some(lit) = self.const_expr(value)? {
                     Ok(Some(match lit {
                         Literal::Int32(i) => match to {
@@ -286,12 +289,14 @@ impl KernelAstPass for ConstToLitPass {
                             PrimitiveTy::Uint32 => Literal::Uint32(i as u32),
                             PrimitiveTy::Float32 => Literal::Float32((i as f32).to_bits()),
                             PrimitiveTy::Bool => Literal::Bool(i != 0),
+                            _ => unreachable!(),
                         },
                         Literal::Uint32(u) => match to {
                             PrimitiveTy::Int32 => Literal::Int32(u as i32),
                             PrimitiveTy::Uint32 => lit,
                             PrimitiveTy::Float32 => Literal::Float32((u as f32).to_bits()),
                             PrimitiveTy::Bool => Literal::Bool(u != 0),
+                            _ => unreachable!(),
                         },
                         Literal::Float32(f_bits) => {
                             let f = f32::from_bits(f_bits);
@@ -300,6 +305,7 @@ impl KernelAstPass for ConstToLitPass {
                                 PrimitiveTy::Uint32 => Literal::Uint32(f as u32),
                                 PrimitiveTy::Float32 => lit,
                                 PrimitiveTy::Bool => Literal::Bool(f != 0.0),
+                                _ => unreachable!(),
                             }
                         }
                         Literal::Bool(b) => match to {
@@ -307,6 +313,7 @@ impl KernelAstPass for ConstToLitPass {
                             PrimitiveTy::Uint32 => Literal::Uint32(b as u32),
                             PrimitiveTy::Float32 => Literal::Float32((b as i32 as f32).to_bits()),
                             PrimitiveTy::Bool => lit,
+                            _ => unreachable!(),
                         },
                     }))
                 } else {
