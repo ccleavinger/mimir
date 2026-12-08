@@ -194,6 +194,7 @@ pub enum ExecutionPath {
     ScalarGpu,
     CooperativeGpu,
     CudaMma,
+    CudaWmma,
     EmulatedGpu,
     UnknownGpu,
 }
@@ -235,6 +236,7 @@ fn results_text(rows: &[RunResult], color: bool) -> String {
             ExecutionPath::EmulatedGpu => ("GPU emulated", Style::new().magenta()),
             ExecutionPath::CooperativeGpu => ("GPU matrix", Style::new().green()),
             ExecutionPath::CudaMma => ("CUDA MMA", Style::new().green()),
+            ExecutionPath::CudaWmma => ("CUDA WMMA", Style::new().green()),
             ExecutionPath::ScalarGpu => ("GPU scalar", Style::new()),
             ExecutionPath::UnknownGpu => ("GPU unknown", Style::new().dim()),
         };

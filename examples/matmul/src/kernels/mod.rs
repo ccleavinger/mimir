@@ -100,7 +100,7 @@ impl Kernel {
             candidates.push((baseline, ScalarOnly));
         }
         if let mimir::BackendCapabilities::Cuda(caps) = device.capabilities().backend {
-            if element == ScalarType::F16 && caps.supports_mma_sync() {
+            if element.is_low_precision() && caps.supports_mma_sync() {
                 // Scalar candidates stay first until timed Orin runs establish
                 // where native schedules are faster. The tuner tries all.
                 let mut staged = self.subgroup_schedule(16, 8, 16, 32);
@@ -108,7 +108,11 @@ impl Kernel {
                 candidates.push((staged, RequireNativeMatrix));
                 let mut explicit = self.subgroup_schedule(16, 8, 16, 32);
                 explicit.name = "cuda-matrix-engine";
-                explicit.hash = portable::fp16_mma_sync;
+                explicit.hash = if element == ScalarType::BF16 {
+                    portable::bf16_mma_sync
+                } else {
+                    portable::fp16_mma_sync
+                };
                 candidates.push((explicit, RequireNativeMatrix));
                 let [m, n, k] = workload;
                 for warps in [1, 2, 4] {
@@ -118,10 +122,25 @@ impl Kernel {
                     candidates.push((vectorized.clone(), RequireNativeMatrixVectorized));
                     if m % 16 == 0 && n % width == 0 && k % 16 == 0 {
                         vectorized.name = "cuda-mma-direct-output";
-                        vectorized.hash = portable::fp16_direct;
+                        vectorized.hash = if element == ScalarType::BF16 {
+                            portable::bf16_direct
+                        } else {
+                            portable::fp16_direct
+                        };
                         candidates.push((vectorized, RequireNativeMatrixVectorized));
                     }
                 }
+            }
+            if element.is_low_precision()
+                && caps.supports_wmma()
+                && (element == ScalarType::F16 || caps.supports_mma_sync())
+            {
+                let mut wmma = self.subgroup_schedule(16, 16, 16, 32);
+                wmma.name = "cuda-wmma-staged";
+                if element == ScalarType::F16 {
+                    wmma.hash = portable::fp16_wmma;
+                }
+                candidates.push((wmma, RequireNativeMatrixVectorized));
             }
         }
         candidates
@@ -319,6 +338,9 @@ mod cuda_matrix_tests {
     ) -> Result<mimir_codegen_ptx::CudaCode, mimir_codegen_ptx::CompileError> {
         let kernel = mimir::Runtime::new().unwrap().kernel(hash).unwrap();
         let mut features = vec![CapabilityKind::TileCopy];
+        if target.supports_wmma() && mode != MatrixMode::Scalar {
+            features.push(CapabilityKind::Wmma);
+        }
         if target.supports_mma() && mode != MatrixMode::Scalar {
             features.push(CapabilityKind::MmaSync);
         }
@@ -328,6 +350,48 @@ mod cuda_matrix_tests {
             .unwrap();
         let spec = selected.specialize_kernel(0, constants).unwrap();
         compile_cuda(&selected, &spec, target, mode)
+    }
+
+    fn assemble_cuda_matrix(name: &str, architecture: &str, ptx: &str) {
+        let source = std::env::temp_dir().join(format!(
+            "mimir-{architecture}-{}-{name}.ptx",
+            std::process::id()
+        ));
+        let cubin = source.with_extension("cubin");
+        super::tests::check_tool(
+            "ptxas",
+            &[
+                "--gpu-name",
+                architecture,
+                "--output-file",
+                cubin.to_str().unwrap(),
+            ],
+            &source,
+            ptx.as_bytes(),
+            None,
+        );
+        if cubin.exists() {
+            let result = std::process::Command::new("cuobjdump")
+                .arg("--dump-sass")
+                .arg(&cubin)
+                .output();
+            std::fs::remove_file(cubin).unwrap();
+            match result {
+                Ok(result) => {
+                    assert!(
+                        result.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&result.stderr)
+                    );
+                    assert!(
+                        String::from_utf8_lossy(&result.stdout).contains("HMMA"),
+                        "{name} did not assemble to HMMA"
+                    );
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("{error}"),
+            }
+        }
     }
 
     #[test]
@@ -370,42 +434,135 @@ mod cuda_matrix_tests {
             assert!(code.ptx.contains("st.global.f32"));
             if name == "direct" {
                 assert!(!code.ptx.contains("st.shared.f32"));
+                assert!(!code.ptx.contains("st.shared.v2.f32"));
+            } else {
+                assert!(code.ptx.contains("st.shared.v2.f32"));
             }
-            let prefix =
-                std::env::temp_dir().join(format!("mimir-sm87-{}-{name}", std::process::id()));
-            let cubin = prefix.with_extension("cubin");
-            super::tests::check_tool(
-                "ptxas",
-                &[
-                    "--gpu-name",
-                    "sm_87",
-                    "--output-file",
-                    cubin.to_str().unwrap(),
-                ],
-                &prefix.with_extension("ptx"),
-                code.ptx.as_bytes(),
-                None,
-            );
-            if cubin.exists() {
-                let result = std::process::Command::new("cuobjdump")
-                    .arg("--dump-sass")
-                    .arg(&cubin)
-                    .output();
-                std::fs::remove_file(cubin).unwrap();
-                match result {
-                    Ok(result) => {
-                        assert!(
-                            result.status.success(),
-                            "{}",
-                            String::from_utf8_lossy(&result.stderr)
-                        );
-                        assert!(String::from_utf8_lossy(&result.stdout).contains("HMMA"));
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => panic!("{error}"),
-                }
-            }
+            assemble_cuda_matrix(name, "sm_87", &code.ptx);
         }
+    }
+
+    #[test]
+    fn cuda_bfloat16_and_wmma_assemble_at_their_minimum_targets() {
+        let volta = CudaTarget {
+            compute_capability: [7, 0],
+            driver_version: 10000,
+            ..target([32, 1, 1])
+        };
+        for (name, hash, cols, device, mode, op, isa) in [
+            (
+                "bf16-portable",
+                portable::bf16,
+                8,
+                target([32, 1, 1]),
+                MatrixMode::Auto,
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32",
+                "sm_87",
+            ),
+            (
+                "bf16-explicit",
+                portable::bf16_mma_sync,
+                8,
+                target([32, 1, 1]),
+                MatrixMode::Native,
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32",
+                "sm_87",
+            ),
+            (
+                "bf16-vector",
+                portable::bf16_direct,
+                32,
+                target([128, 1, 1]),
+                MatrixMode::Vectorized,
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32",
+                "sm_87",
+            ),
+            (
+                "fp16-wmma",
+                portable::fp16_wmma,
+                16,
+                volta,
+                MatrixMode::Native,
+                "wmma.mma.sync.aligned.row.row.m16n16k16.f32.f32",
+                "sm_70",
+            ),
+            (
+                "fp16-wmma-vector",
+                portable::fp16_wmma,
+                16,
+                volta,
+                MatrixMode::Vectorized,
+                "wmma.mma.sync.aligned.row.row.m16n16k16.f32.f32",
+                "sm_70",
+            ),
+            (
+                "bf16-wmma",
+                portable::bf16,
+                16,
+                target([32, 1, 1]),
+                MatrixMode::Vectorized,
+                "wmma.mma.sync.aligned.row.row.m16n16k16.f32.bf16.bf16.f32",
+                "sm_87",
+            ),
+        ] {
+            let code = compile_case(hash, &[16, cols, 16], device, mode).unwrap();
+            assert!(code.native_matrix);
+            assert!(code.ptx.contains(op), "wrong matrix instruction in {name}");
+            let vectorized = mode == MatrixMode::Vectorized;
+            assert_eq!(code.ptx.contains("ld.global.v4.b32"), vectorized);
+            if vectorized {
+                assert!(
+                    code.ptx.contains("st.shared.b16"),
+                    "scalar copy fallback missing"
+                );
+            }
+            if op.starts_with("wmma") {
+                assert!(code.ptx.contains("wmma.load.a.sync"));
+                assert!(code.ptx.contains("wmma.store.d.sync"));
+            }
+            let expected = if op.starts_with("wmma") {
+                mimir_codegen_ptx::CudaMatrixForm::Wmma
+            } else {
+                mimir_codegen_ptx::CudaMatrixForm::Mma
+            };
+            assert_eq!(code.matrix_form, Some(expected));
+            assemble_cuda_matrix(name, isa, &code.ptx);
+        }
+
+        let bf16_volta = compile_case(
+            portable::bf16_mma_sync,
+            &[16, 8, 16],
+            volta,
+            MatrixMode::Auto,
+        )
+        .unwrap();
+        assert!(!bf16_volta.native_matrix);
+        assert_eq!(bf16_volta.matrix_form, None);
+        assert!(!bf16_volta.ptx.contains("mma.sync"));
+        // A generic global output pointer has no WMMA alignment guarantee.
+        let direct = compile_case(
+            portable::fp16_direct,
+            &[16, 16, 16],
+            volta,
+            MatrixMode::Auto,
+        )
+        .unwrap();
+        assert_eq!(direct.matrix_form, None);
+        assert!(compile_case(
+            portable::fp16_direct,
+            &[16, 16, 16],
+            volta,
+            MatrixMode::Native
+        )
+        .is_err());
+        let pascal = CudaTarget {
+            compute_capability: [6, 1],
+            ..volta
+        };
+        let fp16_pascal =
+            compile_case(portable::fp16_wmma, &[16, 16, 16], pascal, MatrixMode::Auto).unwrap();
+        assert!(!fp16_pascal.native_matrix);
+        assert!(!fp16_pascal.ptx.contains("wmma."));
     }
 
     #[mimir::mimir_global]

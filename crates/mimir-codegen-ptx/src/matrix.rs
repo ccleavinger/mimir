@@ -1,4 +1,4 @@
-//! Ampere warp fragments for mma.sync.m16n8k16 with FP16 inputs.
+//! CUDA warp matrix schedules and their legality checks.
 use crate::{CompileError, Result};
 use mimir_ir::flat::*;
 use std::collections::BTreeMap;
@@ -19,6 +19,10 @@ pub struct CudaTarget {
 }
 
 impl CudaTarget {
+    pub fn supports_wmma(self) -> bool {
+        self.compute_capability >= [7, 0] && self.driver_version >= 10000
+    }
+
     pub fn supports_mma(self) -> bool {
         self.compute_capability >= [8, 0] && self.driver_version >= 11000
     }
@@ -28,6 +32,7 @@ impl CudaTarget {
 pub struct CudaCode {
     pub ptx: String,
     pub native_matrix: bool,
+    pub matrix_form: Option<CudaMatrixForm>,
 }
 
 #[derive(Clone)]
@@ -38,19 +43,29 @@ pub(super) struct View {
     pub offset: Vec<(Operand, Operand)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CudaMatrixForm {
+    Mma,
+    Wmma,
+}
+
 pub(super) struct Plan {
+    pub form: CudaMatrixForm,
     definitions: BTreeMap<ValueId, ValueOp>,
     pub warps: u32,
     pub vectorized: bool,
 }
 
-pub(super) fn requires_mma(module: &ValidatedModule, spec: &SpecializedKernel) -> bool {
+pub(super) fn requires_native_matrix(module: &ValidatedModule, spec: &SpecializedKernel) -> bool {
     let has_marker = |routine: &Routine| {
-        routine
-            .body
-            .blocks
-            .iter()
-            .any(|block| block.instructions.contains(&Instruction::RequireCudaMma))
+        routine.body.blocks.iter().any(|block| {
+            block.instructions.iter().any(|i| {
+                matches!(
+                    i,
+                    Instruction::RequireCudaMma | Instruction::RequireCudaWmma
+                )
+            })
+        })
     };
     has_marker(&module.module().kernels[spec.kernel_index].routine)
         || module.module().functions.iter().any(|function| {
@@ -62,6 +77,35 @@ pub(super) fn requires_mma(module: &ValidatedModule, spec: &SpecializedKernel) -
 }
 
 impl Plan {
+    pub fn constant(&self, operand: Operand, spec: &SpecializedRoutine) -> Option<u32> {
+        self.literal(operand, &spec.constants, 0)
+    }
+
+    pub fn shared_rows_aligned(
+        &self,
+        view: &View,
+        spec: &SpecializedRoutine,
+        element: ScalarType,
+        columns: u32,
+        multiple: u32,
+    ) -> bool {
+        let shared = matches!(view.buffer, Operand::Storage(id)
+            if spec.allocations.iter().any(|a| a.id == id && a.space == AddressSpace::Workgroup && a.element == element));
+        shared
+            && self
+                .constant(view.strides[0], spec)
+                .is_some_and(|stride| stride >= columns && stride % multiple == 0)
+            && view.offset.iter().all(|&(coordinate, stride)| {
+                let coordinate = self.constant(coordinate, spec);
+                let stride = self.constant(stride, spec);
+                coordinate.is_some_and(|v| v % multiple == 0)
+                    || stride.is_some_and(|v| v % multiple == 0)
+                    || coordinate
+                        .zip(stride)
+                        .is_some_and(|(c, s)| (c % multiple * (s % multiple)) % multiple == 0)
+            })
+    }
+
     pub fn view(&self, operand: Operand) -> Option<View> {
         self.view_at(operand, 0)
     }
@@ -141,25 +185,25 @@ impl Plan {
     pub fn select(
         routine: &Routine,
         spec: &SpecializedRoutine,
-        workgroup: [u32; 3],
+        target: CudaTarget,
         vectorized: bool,
     ) -> Result<Self> {
-        let [threads, 1, 1] = workgroup else {
+        let [threads, 1, 1] = target.workgroup else {
             return Err(CompileError(
-                "CUDA MMA needs a one-dimensional workgroup".into(),
+                "CUDA matrix lowering needs a one-dimensional workgroup".into(),
             ));
         };
         let warps = match threads {
             32 | 64 | 128 => threads / 32,
             _ => {
                 return Err(CompileError(
-                    "CUDA MMA needs one, two or four full warps".into(),
+                    "CUDA matrix lowering needs one, two or four full warps".into(),
                 ));
             }
         };
         if !subgroup_matrices_are_uniform(routine) {
             return Err(CompileError(
-                "CUDA MMA requires convergent workgroup control and uniform tile operands".into(),
+                "CUDA matrix lowering requires convergent workgroup control and uniform tile operands".into(),
             ));
         }
         let instructions = || {
@@ -171,21 +215,29 @@ impl Plan {
         };
         if instructions().any(|i| matches!(i, Instruction::Call { .. })) {
             return Err(CompileError(
-                "CUDA MMA currently requires a kernel without device calls".into(),
+                "CUDA matrix lowering currently requires a kernel without device calls".into(),
             ));
         }
-        if warps != 1 && instructions().any(|i| matches!(i, Instruction::RequireCudaMma)) {
+        let explicit_mma = instructions().any(|i| matches!(i, Instruction::RequireCudaMma));
+        let explicit_wmma = instructions().any(|i| matches!(i, Instruction::RequireCudaWmma));
+        if explicit_mma && explicit_wmma {
             return Err(CompileError(
-                "explicit m16n8k16 MMA requires a single warp".into(),
+                "CUDA kernel mixes explicit MMA and WMMA fragments".into(),
             ));
         }
-        let plan = Self {
+        if warps != 1 && (explicit_mma || explicit_wmma) {
+            return Err(CompileError(
+                "explicit CUDA matrix instructions require a single warp".into(),
+            ));
+        }
+        let mut plan = Self {
             definitions: instructions()
                 .filter_map(|i| match i {
                     Instruction::Value { result, op } => Some((*result, op.clone())),
                     _ => None,
                 })
                 .collect(),
+            form: CudaMatrixForm::Mma,
             warps,
             vectorized,
         };
@@ -203,16 +255,50 @@ impl Plan {
                 _ => None,
             })
             .collect();
-        for (&id, &(element, role)) in &types {
-            let expected = match role {
-                MatrixRole::MatrixA => (ScalarType::F16, [16, 16]),
-                MatrixRole::MatrixB => (ScalarType::F16, [16, 8 * warps]),
-                MatrixRole::Accumulator => (ScalarType::F32, [16, 8 * warps]),
-            };
-            if (element, shapes[&id]) != expected {
-                return Err(CompileError(
-                    "CUDA MMA needs FP16 A[16,16], B[16,8 × warps] and FP32 C[16,8 × warps]".into(),
-                ));
+        let shape_matches = |form| {
+            types.iter().all(|(id, &(element, role))| {
+                let width = if form == CudaMatrixForm::Mma {
+                    8 * warps
+                } else {
+                    16
+                };
+                let shape = if role == MatrixRole::MatrixA {
+                    [16, 16]
+                } else {
+                    [16, width]
+                };
+                let supported = if role == MatrixRole::Accumulator {
+                    element == ScalarType::F32
+                } else {
+                    element == ScalarType::F16
+                        || (element == ScalarType::BF16 && target.supports_mma())
+                };
+                supported && shapes[id] == shape
+            })
+        };
+        plan.form = if !explicit_wmma && target.supports_mma() && shape_matches(CudaMatrixForm::Mma)
+        {
+            CudaMatrixForm::Mma
+        } else if !explicit_mma
+            && target.supports_wmma()
+            && warps == 1
+            && shape_matches(CudaMatrixForm::Wmma)
+        {
+            CudaMatrixForm::Wmma
+        } else {
+            return Err(CompileError("CUDA needs compatible FP16 or BF16 matrix fragments and FP32 accumulation (MMA 16×8×16 per warp or single-warp WMMA 16×16×16)".into()));
+        };
+        if plan.form == CudaMatrixForm::Wmma {
+            let mut inputs = types
+                .values()
+                .filter(|(_, role)| *role != MatrixRole::Accumulator)
+                .map(|(ty, _)| *ty);
+            if let Some(first) = inputs.next() {
+                if inputs.any(|ty| ty != first) {
+                    return Err(CompileError(
+                        "WMMA fragments require a single multiplicand type in the kernel".into(),
+                    ));
+                }
             }
         }
         let literal = |o| plan.literal(o, &spec.constants, 0);
@@ -253,17 +339,23 @@ impl Plan {
                     "CUDA MMA requires a matching row-major view".into(),
                 ));
             }
-            if load && types[&id].1 != MatrixRole::Accumulator {
-                let shared = matches!(view.buffer, Operand::Storage(id)
-                    if spec.allocations.iter().any(|a| a.id == id && a.space == AddressSpace::Workgroup && a.element == ScalarType::F16));
-                let aligned = literal(view.strides[0])
-                    .is_some_and(|stride| stride >= shapes[&id][1] && stride % 8 == 0)
-                    && view.offset.iter().all(|&(coordinate, stride)| {
-                        literal(coordinate).is_some_and(|v| v % 8 == 0)
-                            || literal(stride).is_some_and(|v| v % 8 == 0)
-                    });
-                if !shared || !aligned {
-                    return Err(CompileError("ldmatrix requires aligned FP16 workgroup storage with a stride divisible by eight".into()));
+            if plan.form == CudaMatrixForm::Wmma
+                || (load && types[&id].1 != MatrixRole::Accumulator)
+            {
+                let (element, _) = types[&id];
+                // The shared symbol alignment is set in the emitter. External
+                // pointers carry no alignment guarantee in the current ABI.
+                let multiple = if plan.form == CudaMatrixForm::Wmma {
+                    32 / element.storage_bytes() as u32
+                } else {
+                    8
+                };
+                if !plan.shared_rows_aligned(&view, spec, element, shapes[&id][1], multiple) {
+                    return Err(CompileError(if plan.form == CudaMatrixForm::Wmma {
+                        "WMMA requires aligned workgroup storage and row strides in multiples of 32 bytes"
+                    } else {
+                        "ldmatrix requires aligned 16-bit workgroup storage with a stride divisible by eight"
+                    }.into()));
                 }
             } else if literal(view.strides[0]).is_some_and(|stride| stride < shapes[&id][1]) {
                 return Err(CompileError(
@@ -290,20 +382,33 @@ impl Plan {
         let destination = self
             .view(destination)
             .ok_or_else(|| CompileError("vectorized copy needs a concrete destination".into()))?;
-        let fp16 = |buffer| {
-            match buffer {
-            Operand::Parameter(id) => routine.header.parameters.iter().any(|p| {
-                p.id == id && matches!(p.ty, Type::Buffer { element: ScalarType::F16, space: AddressSpace::Global, .. })
+        let source_type = match source.buffer {
+            Operand::Parameter(id) => routine.header.parameters.iter().find_map(|p| match p.ty {
+                Type::Buffer {
+                    element,
+                    space: AddressSpace::Global,
+                    ..
+                } if p.id == id => Some(element),
+                _ => None,
             }),
-            Operand::Storage(id) => routine.header.variables.iter().any(|v| {
-                matches!(v, Variable::Storage { id: storage, element: ScalarType::F16, space: AddressSpace::Workgroup, .. } if *storage == id)
-            }),
-            _ => false,
-        }
+            _ => None,
         };
-        if !fp16(source.buffer) || !fp16(destination.buffer) {
+        let destination_type = match destination.buffer {
+            Operand::Storage(id) => routine.header.variables.iter().find_map(|v| match *v {
+                Variable::Storage {
+                    id: storage,
+                    element,
+                    space: AddressSpace::Workgroup,
+                    ..
+                } if storage == id => Some(element),
+                _ => None,
+            }),
+            _ => None,
+        };
+        if !source_type.is_some_and(ScalarType::is_low_precision) || source_type != destination_type
+        {
             return Err(CompileError(
-                "vectorized CUDA copy needs FP16 global-to-shared tiles".into(),
+                "vectorized CUDA copy needs matching 16-bit global-to-shared tiles".into(),
             ));
         }
         for (a, b) in source.shape.into_iter().zip(destination.shape) {

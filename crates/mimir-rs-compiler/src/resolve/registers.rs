@@ -30,24 +30,32 @@ impl Resolver {
         let E::Call(callee, args) = &e.kind else {
             return Ok(None);
         };
-        let cuda_witness = match &callee.kind {
-            E::Field(receiver, method) if method == "mma_f16_m16n8k16" => {
-                let id = self.local(receiver)?;
-                if !matches!(
-                    self.types.get(&id),
-                    Some(ResolvedTy::Capability(
-                        mimir_ir::flat::CapabilityKind::MmaSync
-                    ))
-                ) {
-                    return Err(self.error(&e.span, "expected a MmaSync capability witness"));
+        use mimir_ir::flat::CapabilityKind::{MmaSync, Wmma};
+        let explicit = match &callee.kind {
+            E::Field(receiver, method) => {
+                let intrinsic = match method.as_str() {
+                    "mma_f16_m16n8k16" => Some((MmaSync, PrimitiveTy::Float16)),
+                    "mma_bf16_m16n8k16" => Some((MmaSync, PrimitiveTy::BFloat16)),
+                    "mma_f16_m16n16k16" => Some((Wmma, PrimitiveTy::Float16)),
+                    _ => None,
+                };
+                if let Some((capability, element)) = intrinsic {
+                    let id = self.local(receiver)?;
+                    if !matches!(self.types.get(&id), Some(ResolvedTy::Capability(kind)) if *kind == capability)
+                    {
+                        return Err(self.error(
+                            &e.span,
+                            &format!("expected a {capability:?} capability witness"),
+                        ));
+                    }
+                    Some((id, capability, element))
+                } else {
+                    None
                 }
-                Some(id)
             }
             _ => None,
         };
-        if cuda_witness.is_some()
-            || matches!(&callee.kind, E::Path(path) if path == &["matmul_add"])
-        {
+        if explicit.is_some() || matches!(&callee.kind, E::Path(path) if path == &["matmul_add"]) {
             if args.len() != 3 {
                 return Err(self.error(&e.span, "matmul_add requires A, B and accumulator"));
             }
@@ -67,15 +75,18 @@ impl Resolver {
                     "matrix multiply requires matching A/B element types and an f32 accumulator",
                 ));
             }
-            if cuda_witness.is_some() && at != PrimitiveTy::Float16 {
-                return Err(self.error(&e.span, "explicit CUDA MMA requires FP16 operands"));
+            if explicit.is_some_and(|(_, _, element)| at != element) {
+                return Err(self.error(
+                    &e.span,
+                    "matrix input type does not match the explicit CUDA intrinsic",
+                ));
             }
             return Ok(Some((
                 RegTileExpr::MulAdd {
                     a,
                     b,
                     accumulator,
-                    cuda_witness,
+                    cuda_witness: explicit.map(|(id, capability, _)| (id, capability)),
                 },
                 PrimitiveTy::Float32,
                 Accumulator,

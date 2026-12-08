@@ -309,6 +309,7 @@ impl Inliner<'_> {
                         },
                         Instruction::Barrier => Instruction::Barrier,
                         Instruction::RequireCudaMma => Instruction::RequireCudaMma,
+                        Instruction::RequireCudaWmma => Instruction::RequireCudaWmma,
                         _ => unreachable!(),
                     };
                     self.blocks[current.0 as usize].instructions.push(mapped);

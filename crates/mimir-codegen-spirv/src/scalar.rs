@@ -136,7 +136,7 @@ impl Compiler {
             Instruction::MatStore { .. } => {
                 return Err(CompileError("matrix tiles must be lowered".into()));
             }
-            Instruction::RequireCudaMma => {
+            Instruction::RequireCudaMma | Instruction::RequireCudaWmma => {
                 return Err(CompileError(
                     "explicit CUDA MMA requires the CUDA backend".into(),
                 ));

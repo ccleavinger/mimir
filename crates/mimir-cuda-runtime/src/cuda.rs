@@ -129,7 +129,7 @@ struct CompiledKernel {
     max_threads: u32,
     shared_bytes: u32,
     registers_per_thread: Option<u32>,
-    native_matrix: bool,
+    matrix_form: Option<mimir_codegen_ptx::CudaMatrixForm>,
 }
 // Module/function handles are accessed only while the device mutex is held.
 unsafe impl Send for CompiledKernel {}
@@ -276,13 +276,15 @@ fn discover_with(driver: Arc<Driver>) -> ExecutionResult<Vec<Arc<dyn DeviceBacke
                         driver_version: version,
                         emitted_ptx: if major >= 8 && version >= 11000 {
                             [7, 0]
+                        } else if major >= 7 && version >= 10000 {
+                            [6, 3]
                         } else {
                             [6, 0]
                         },
                     },
                 ),
                 software_low_precision: true,
-                native_matrix_implemented: major >= 8 && version >= 11000,
+                native_matrix_implemented: major >= 7 && version >= 10000,
                 native_async_tiles_implemented: false,
             },
             limits,
@@ -412,9 +414,12 @@ impl CudaDevice {
     }
 
     fn variant_key(&self, launch: &Launch<'_>) -> mimir_ir::flat::VariantKey {
-        let mut options = concat!("mimir.ptx.v3:scalar6:mma7:abi2:", env!("CARGO_PKG_VERSION"))
-            .as_bytes()
-            .to_vec();
+        let mut options = concat!(
+            "mimir.ptx.v4:scalar6:wmma63:mma7:abi2:",
+            env!("CARGO_PKG_VERSION")
+        )
+        .as_bytes()
+        .to_vec();
         // Scalar-only kernels keep their existing geometry-independent cache.
         if Self::matrix_mode(launch) != mimir_codegen_ptx::MatrixMode::Scalar
             && launch
@@ -432,12 +437,15 @@ impl CudaDevice {
     fn lowering_plan(
         &self,
         launch: &Launch<'_>,
-        native: bool,
+        form: Option<mimir_codegen_ptx::CudaMatrixForm>,
     ) -> mimir_runtime_core::KernelLoweringPlan {
         use mimir_runtime_core::{FallbackReason, MatrixLowering};
         let mut plan = mimir_runtime_core::baseline_lowering_plan(launch, "cuda", false);
-        if native {
-            plan.matrix = MatrixLowering::CudaMma;
+        if let Some(form) = form {
+            plan.matrix = match form {
+                mimir_codegen_ptx::CudaMatrixForm::Mma => MatrixLowering::CudaMma,
+                mimir_codegen_ptx::CudaMatrixForm::Wmma => MatrixLowering::CudaWmma,
+            };
             plan.matrix_subgroup_size = Some(32);
             plan.reasons
                 .retain(|reason| *reason != FallbackReason::MatrixEmulation);
@@ -450,7 +458,7 @@ impl CudaDevice {
         launch: &Launch<'_>,
         kernel: &CompiledKernel,
     ) -> mimir_runtime_core::KernelLoweringPlan {
-        let mut plan = self.lowering_plan(launch, kernel.native_matrix);
+        let mut plan = self.lowering_plan(launch, kernel.matrix_form);
         plan.compiled_shared_bytes = Some(u64::from(kernel.shared_bytes));
         plan.registers_per_thread = kernel.registers_per_thread;
         plan
@@ -532,7 +540,7 @@ impl CudaDevice {
             max_threads: 0,
             shared_bytes: 0,
             registers_per_thread: None,
-            native_matrix: code.native_matrix,
+            matrix_form: code.matrix_form,
         };
         let entry = CString::new(mimir_codegen_ptx::ENTRY_NAME).unwrap();
         driver.check(
@@ -667,14 +675,17 @@ impl DeviceBackend for CudaDevice {
 
     fn inspect(&self, launch: &Launch<'_>) -> Option<mimir_runtime_core::KernelLoweringPlan> {
         let mode = Self::matrix_mode(launch);
-        let native = mode != mimir_codegen_ptx::MatrixMode::Scalar
-            && mimir_codegen_ptx::can_use_cuda_mma(
+        let form = if mode == mimir_codegen_ptx::MatrixMode::Scalar {
+            None
+        } else {
+            mimir_codegen_ptx::cuda_matrix_form(
                 launch.execution_kernel().ir(),
                 launch.specialized(),
                 self.cuda_target(launch),
                 mode == mimir_codegen_ptx::MatrixMode::Vectorized,
-            );
-        Some(self.lowering_plan(launch, native))
+            )
+        };
+        Some(self.lowering_plan(launch, form))
     }
 
     fn prepare(

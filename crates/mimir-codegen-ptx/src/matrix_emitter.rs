@@ -1,8 +1,23 @@
 use super::*;
-use crate::matrix::View;
+use crate::matrix::{CudaMatrixForm, View};
+use ptx::{MatrixInput16, WmmaInput, WmmaLoad};
 
 impl Emitter<'_> {
-    pub(super) fn fragment_type(role: MatrixRole) -> (Ty, usize) {
+    fn fragment_element(&self, id: ValueId) -> ScalarType {
+        let Type::RegTile { element, .. } = self.types[&id] else {
+            unreachable!("expected a matrix fragment")
+        };
+        element
+    }
+
+    pub(super) fn fragment_type(&self, id: ValueId, role: MatrixRole) -> (Ty, usize) {
+        if self.matrix.expect("matrix plan").form == CudaMatrixForm::Wmma {
+            return match role {
+                MatrixRole::Accumulator => (Ty::F32, 8),
+                _ if self.fragment_element(id) == ScalarType::BF16 => (Ty::B32, 4),
+                _ => (Ty::B32, 8),
+            };
+        }
         match role {
             MatrixRole::MatrixA => (Ty::B32, 4),
             MatrixRole::MatrixB => (Ty::B32, 2),
@@ -10,15 +25,51 @@ impl Emitter<'_> {
         }
     }
 
-    pub(super) fn fragment_register(id: ValueId, role: MatrixRole, slot: usize) -> Register {
+    pub(super) fn fragment_register(&self, id: ValueId, role: MatrixRole, slot: usize) -> Register {
         Register {
             id: RegisterId::Fragment(id.0, slot),
-            ty: Self::fragment_type(role).0,
+            ty: self.fragment_type(id, role).0,
         }
     }
 
-    fn fragments<const N: usize>(id: ValueId, role: MatrixRole) -> [Register; N] {
-        std::array::from_fn(|slot| Self::fragment_register(id, role, slot))
+    fn fragments<const N: usize>(&self, id: ValueId, role: MatrixRole) -> [Register; N] {
+        std::array::from_fn(|slot| self.fragment_register(id, role, slot))
+    }
+
+    fn wmma_input(&self, id: ValueId, role: MatrixRole) -> WmmaInput {
+        if self.fragment_element(id) == ScalarType::BF16 {
+            WmmaInput::Bf16(self.fragments(id, role))
+        } else {
+            WmmaInput::F16(self.fragments(id, role))
+        }
+    }
+
+    fn transfer_wmma(&mut self, operand: Operand, id: ValueId, role: MatrixRole, store: bool) {
+        let view = self
+            .matrix
+            .expect("matrix plan")
+            .view(operand)
+            .expect("checked view");
+        let address = self.matrix_address(&view, uint(0), uint(0));
+        let (stride, _) = self.operand(view.strides[0]);
+        if store {
+            self.push(Statement::StoreWmmaM16N16K16 {
+                address,
+                stride,
+                value: self.fragments(id, role),
+            });
+        } else {
+            let fragment = match role {
+                MatrixRole::MatrixA => WmmaLoad::A(self.wmma_input(id, role)),
+                MatrixRole::MatrixB => WmmaLoad::B(self.wmma_input(id, role)),
+                MatrixRole::Accumulator => WmmaLoad::C(self.fragments(id, role)),
+            };
+            self.push(Statement::LoadWmmaM16N16K16 {
+                fragment,
+                address,
+                stride,
+            });
+        }
     }
 
     fn matrix_address(&mut self, view: &View, row: Value, column: Value) -> Address {
@@ -87,23 +138,23 @@ impl Emitter<'_> {
         };
         self.push(if role == MatrixRole::MatrixA {
             Statement::LoadMatrixX4 {
-                result: Self::fragments(id, role),
+                result: self.fragments(id, role),
                 address,
             }
         } else {
             Statement::LoadMatrixX2Transpose {
-                result: Self::fragments(id, role),
+                result: self.fragments(id, role),
                 address,
             }
         });
     }
 
     fn transfer_accumulator(&mut self, operand: Operand, id: ValueId, store: bool) {
-        let view = self
-            .matrix
-            .expect("matrix plan")
-            .view(operand)
-            .expect("checked view");
+        let plan = self.matrix.expect("matrix plan");
+        let view = plan.view(operand).expect("checked view");
+        // MMA maps two adjacent columns to each lane. Shared allocations
+        // are aligned, so an even row stride and origin prove an 8-byte pair.
+        let vector = plan.shared_rows_aligned(&view, self.spec, ScalarType::F32, 8 * plan.warps, 2);
         let lane = self.read_special(Special::Lane);
         let row = self.calc(ptx::SHR_U32, Ty::U32, [lane, uint(2)]);
         let thread = self.calc(ptx::AND_B32, Ty::U32, [lane, uint(3)]);
@@ -116,27 +167,47 @@ impl Emitter<'_> {
         );
         for (pair, row) in [row, second_row].into_iter().enumerate() {
             let address = self.matrix_address(&view, row, column);
-            for slot in 0..2 {
-                let register =
-                    Self::fragment_register(id, MatrixRole::Accumulator, pair * 2 + slot);
-                let address = address.with_offset(slot as u32 * 4);
-                if store {
-                    self.store(Ty::F32, address, register.into());
+            let registers = std::array::from_fn(|slot| {
+                self.fragment_register(id, MatrixRole::Accumulator, pair * 2 + slot)
+            });
+            if vector {
+                self.push(if store {
+                    Statement::StoreSharedF32Pair {
+                        address,
+                        value: registers,
+                    }
                 } else {
-                    self.load(Ty::F32, address, register);
+                    Statement::LoadSharedF32Pair {
+                        address,
+                        result: registers,
+                    }
+                });
+            } else {
+                for (slot, register) in registers.into_iter().enumerate() {
+                    let address = address.with_offset(slot as u32 * 4);
+                    if store {
+                        self.store(Ty::F32, address, register.into());
+                    } else {
+                        self.load(Ty::F32, address, register);
+                    }
                 }
             }
         }
     }
 
     pub(super) fn matrix_instruction(&mut self, instruction: &Instruction) -> bool {
+        let wmma = self.matrix.expect("matrix plan").form == CudaMatrixForm::Wmma;
         match instruction {
-            Instruction::RequireCudaMma => {}
+            Instruction::RequireCudaMma | Instruction::RequireCudaWmma => {}
             Instruction::MatStore {
                 tile: Operand::Value(id),
                 view,
             } => {
-                self.transfer_accumulator(*view, *id, true);
+                if wmma {
+                    self.transfer_wmma(*view, *id, MatrixRole::Accumulator, true);
+                } else {
+                    self.transfer_accumulator(*view, *id, true);
+                }
             }
             Instruction::TileCopy {
                 source,
@@ -149,13 +220,16 @@ impl Emitter<'_> {
                 Type::RegTile { role, .. } => match op {
                     ValueOp::MatFill { value, .. } => {
                         let (value, _) = self.operand(*value);
-                        for slot in 0..4 {
+                        for slot in 0..self.fragment_type(*result, role).1 {
                             self.emit(
                                 ptx::mov(Ty::F32),
-                                Self::fragment_register(*result, role, slot),
+                                self.fragment_register(*result, role, slot),
                                 [value],
                             );
                         }
+                    }
+                    ValueOp::MatLoad { view, .. } if wmma => {
+                        self.transfer_wmma(*view, *result, role, false);
                     }
                     ValueOp::MatLoad { view, .. } if role == MatrixRole::Accumulator => {
                         self.transfer_accumulator(*view, *result, false);
@@ -166,20 +240,36 @@ impl Emitter<'_> {
                         b: Operand::Value(b),
                         accumulator: Operand::Value(c),
                     } => {
-                        self.push(Statement::MmaM16N8K16F16 {
-                            result: Self::fragments(*result, MatrixRole::Accumulator),
-                            a: Self::fragments(*a, MatrixRole::MatrixA),
-                            b: Self::fragments(*b, MatrixRole::MatrixB),
-                            c: Self::fragments(*c, MatrixRole::Accumulator),
-                        });
+                        let instruction = if wmma {
+                            Statement::WmmaM16N16K16 {
+                                result: self.fragments(*result, MatrixRole::Accumulator),
+                                a: self.wmma_input(*a, MatrixRole::MatrixA),
+                                b: self.wmma_input(*b, MatrixRole::MatrixB),
+                                c: self.fragments(*c, MatrixRole::Accumulator),
+                            }
+                        } else {
+                            let input = if self.fragment_element(*a) == ScalarType::BF16 {
+                                MatrixInput16::Bf16
+                            } else {
+                                MatrixInput16::F16
+                            };
+                            Statement::MmaM16N8K16 {
+                                input,
+                                result: self.fragments(*result, MatrixRole::Accumulator),
+                                a: self.fragments(*a, MatrixRole::MatrixA),
+                                b: self.fragments(*b, MatrixRole::MatrixB),
+                                c: self.fragments(*c, MatrixRole::Accumulator),
+                            }
+                        };
+                        self.push(instruction);
                     }
                     ValueOp::Copy(Operand::Value(src)) => {
-                        let (ty, slots) = Self::fragment_type(role);
+                        let (ty, slots) = self.fragment_type(*result, role);
                         for slot in 0..slots {
                             self.emit(
                                 ptx::mov(ty),
-                                Self::fragment_register(*result, role, slot),
-                                [Self::fragment_register(*src, role, slot).into()],
+                                self.fragment_register(*result, role, slot),
+                                [self.fragment_register(*src, role, slot).into()],
                             );
                         }
                     }
@@ -196,6 +286,17 @@ impl Emitter<'_> {
         let plan = self.matrix.expect("matrix plan");
         let source = plan.view(source).expect("checked vector source");
         let destination = plan.view(destination).expect("checked vector destination");
+        let shape = source.shape.map(|o| plan.constant(o, self.spec));
+        let threads = plan.warps * 32;
+        let static_vectors = match shape {
+            [Some(rows), Some(columns)] if columns % 8 == 0 => {
+                let width = columns / 8;
+                rows.checked_mul(width)
+                    .filter(|&total| total > 0 && total <= threads * 2)
+                    .map(|total| (total, width))
+            }
+            _ => None,
+        };
         let (rows, _) = self.operand(source.shape[0]);
         let (columns, _) = self.operand(source.shape[1]);
         let source_base = self.matrix_address(&source, uint(0), uint(0)).base();
@@ -233,8 +334,33 @@ impl Emitter<'_> {
             );
             self.branch(scalar, Some(noncontiguous), true);
         }
-        let vectors = self.calc(ptx::SHR_U32, Ty::U32, [columns, uint(3)]);
-        self.copy_loop(&source, &destination, rows, vectors, true);
+        if let Some((total, width)) = static_vectors {
+            let thread = self.read_special(Special::Thread(ptx::Axis::X));
+            for chunk in (0..total).step_by(threads as usize) {
+                let count = (total - chunk).min(threads);
+                if count < threads {
+                    let inactive = self.calc(
+                        ptx::compare(Comparison::Ge, Ty::U32),
+                        Ty::Pred,
+                        [thread, uint(count)],
+                    );
+                    self.branch(done, Some(inactive), false);
+                }
+                let index = if chunk == 0 {
+                    thread
+                } else {
+                    self.calc(
+                        ptx::arithmetic(Arithmetic::Add, Ty::U32),
+                        Ty::U32,
+                        [thread, uint(chunk)],
+                    )
+                };
+                self.copy_tile_chunk(&source, &destination, index, uint(width), true);
+            }
+        } else {
+            let vectors = self.calc(ptx::SHR_U32, Ty::U32, [columns, uint(3)]);
+            self.copy_loop(&source, &destination, rows, vectors, true);
+        }
         self.branch(done, None, true);
         self.mark(scalar);
         self.copy_loop(&source, &destination, rows, columns, false);
@@ -265,6 +391,34 @@ impl Emitter<'_> {
             [index, total],
         );
         self.branch(done, Some(finished), false);
+        self.copy_tile_chunk(source, destination, index, columns, vector);
+        let left = self.calc(
+            ptx::arithmetic(Arithmetic::Sub, Ty::U32),
+            Ty::U32,
+            [total, index],
+        );
+        let step = self.calc(
+            ptx::arithmetic(Arithmetic::Min, Ty::U32),
+            Ty::U32,
+            [left, threads],
+        );
+        self.emit(
+            ptx::arithmetic(Arithmetic::Add, Ty::U32),
+            index.register(),
+            [index, step],
+        );
+        self.branch(head, None, false);
+        self.mark(done);
+    }
+
+    fn copy_tile_chunk(
+        &mut self,
+        source: &View,
+        destination: &View,
+        index: Value,
+        columns: Value,
+        vector: bool,
+    ) {
         let row = self.calc(
             ptx::arithmetic(Arithmetic::Div, Ty::U32),
             Ty::U32,
@@ -296,22 +450,5 @@ impl Emitter<'_> {
             let value = self.load_value(Ty::B16, src, Ty::B16);
             self.store(Ty::B16, dst, value);
         }
-        let left = self.calc(
-            ptx::arithmetic(Arithmetic::Sub, Ty::U32),
-            Ty::U32,
-            [total, index],
-        );
-        let step = self.calc(
-            ptx::arithmetic(Arithmetic::Min, Ty::U32),
-            Ty::U32,
-            [left, threads],
-        );
-        self.emit(
-            ptx::arithmetic(Arithmetic::Add, Ty::U32),
-            index.register(),
-            [index, step],
-        );
-        self.branch(head, None, false);
-        self.mark(done);
     }
 }

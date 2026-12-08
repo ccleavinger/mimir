@@ -197,13 +197,23 @@ impl KernelAstPass for ValidityPass {
                     } => {
                         let ta = self.lookup(*a, span)?.0;
                         let tb = self.lookup(*b, span)?.0;
-                        if let Some(witness) = cuda_witness {
+                        if let Some((witness, capability)) = cuda_witness {
                             require(
-                                self.lookup(*witness, span)?.0
-                                    == Ty::Capability(mimir_ir::flat::CapabilityKind::MmaSync)
-                                    && ta == Ty::RegTile(PrimitiveTy::Float16, MatrixA),
+                                self.lookup(*witness, span)?.0 == Ty::Capability(*capability)
+                                    && matches!(
+                                        capability,
+                                        mimir_ir::flat::CapabilityKind::MmaSync
+                                            | mimir_ir::flat::CapabilityKind::Wmma
+                                    )
+                                    && matches!(
+                                        ta,
+                                        Ty::RegTile(
+                                            PrimitiveTy::Float16 | PrimitiveTy::BFloat16,
+                                            MatrixA
+                                        )
+                                    ),
                                 span,
-                                "explicit CUDA MMA requires the MmaSync witness and FP16 operands",
+                                "explicit CUDA matrix operations require the corresponding witness and 16-bit operands",
                             )?;
                         }
                         require(

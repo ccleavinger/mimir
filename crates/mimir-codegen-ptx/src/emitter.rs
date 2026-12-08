@@ -211,15 +211,15 @@ impl<'a> Emitter<'a> {
                 let Operand::Value(source) = source else {
                     unreachable!("validated tile")
                 };
-                let (ty, slots) = Self::fragment_type(role);
+                let (ty, slots) = self.fragment_type(dest, role);
                 for slot in 0..slots {
                     let temp = self.temp(ty);
                     self.emit(
                         ptx::mov(ty),
                         temp,
-                        [Self::fragment_register(source, role, slot).into()],
+                        [self.fragment_register(source, role, slot).into()],
                     );
-                    staged.push((Self::fragment_register(dest, role, slot), temp));
+                    staged.push((self.fragment_register(dest, role, slot), temp));
                 }
             } else {
                 let dest = self.value_register(dest);
@@ -413,9 +413,9 @@ impl<'a> Emitter<'a> {
                     match ty {
                         Type::MemTile { .. } => {}
                         Type::RegTile { role, .. } => {
-                            let (_, slots) = Self::fragment_type(role);
+                            let (_, slots) = self.fragment_type(id, role);
                             for slot in 0..slots {
-                                self.declare(Self::fragment_register(id, role, slot));
+                                self.declare(self.fragment_register(id, role, slot));
                             }
                         }
                         _ => self.declare(self.value_register(id)),
@@ -433,8 +433,14 @@ impl<'a> Emitter<'a> {
                             access: Access::ReadWrite,
                         },
                     );
-                    let alignment = if self.matrix.is_some() && space == AddressSpace::Workgroup {
-                        16
+                    let alignment = if let Some(plan) =
+                        self.matrix.filter(|_| space == AddressSpace::Workgroup)
+                    {
+                        if plan.form == crate::matrix::CudaMatrixForm::Wmma {
+                            32
+                        } else {
+                            16
+                        }
                     } else {
                         4
                     };

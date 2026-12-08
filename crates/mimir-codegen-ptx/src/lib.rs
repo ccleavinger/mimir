@@ -3,7 +3,7 @@ mod emitter;
 mod matrix;
 mod ptx;
 use emitter::Emitter;
-pub use matrix::{CudaCode, CudaTarget, MatrixMode};
+pub use matrix::{CudaCode, CudaMatrixForm, CudaTarget, MatrixMode};
 
 use mimir_ir::flat::*;
 use std::collections::BTreeMap;
@@ -44,9 +44,9 @@ fn emit_function(
 /// No CUDA toolkit, libdevice, LLVM, or GPU is required to generate PTX.
 pub fn compile(module: &ValidatedModule, specialized: &SpecializedKernel) -> Result<String> {
     verify_specialization(module, specialized)?;
-    if matrix::requires_mma(module, specialized) {
+    if matrix::requires_native_matrix(module, specialized) {
         return Err(CompileError(
-            "explicit CUDA MMA cannot use scalar lowering".into(),
+            "explicit CUDA matrix instructions cannot use scalar lowering".into(),
         ));
     }
     compile_scalar(module, specialized)
@@ -61,94 +61,100 @@ pub fn compile_cuda(
     mode: MatrixMode,
 ) -> Result<CudaCode> {
     verify_specialization(module, specialized)?;
-    let required = matrix::requires_mma(module, specialized)
+    let required = matrix::requires_native_matrix(module, specialized)
         || matches!(mode, MatrixMode::Native | MatrixMode::Vectorized);
     if mode != MatrixMode::Scalar
-        && target.supports_mma()
+        && target.supports_wmma()
         && module.uses_reg_tiles(specialized.kernel_index)
     {
-        let kernel = &module.module().kernels[specialized.kernel_index];
-        match matrix::Plan::select(
-            &kernel.routine,
-            &specialized.kernel,
-            target.workgroup,
-            mode == MatrixMode::Vectorized,
-        ) {
-            Ok(_) => {
-                let lowered = if mode == MatrixMode::Vectorized {
-                    module.lower_scalar_mem_tile_accesses(
-                        specialized.kernel_index,
-                        &specialized.constant_values,
-                    )
-                } else {
-                    module.lower_mem_tiles_for_matrices(
-                        specialized.kernel_index,
-                        &specialized.constant_values,
-                    )
-                }
-                .map_err(|error| CompileError(error.to_string()))?
-                .ok_or_else(|| CompileError("CUDA MMA needs memory tiles".into()))?;
-                let spec = lowered
-                    .specialize_kernel(0, &specialized.constant_values)
-                    .map_err(|error| CompileError(error.to_string()))?;
-                let routine = &lowered.module().kernels[0].routine;
-                let plan = matrix::Plan::select(
-                    routine,
-                    &spec.kernel,
-                    target.workgroup,
-                    mode == MatrixMode::Vectorized,
-                )?;
-                let names = BTreeMap::new();
-                // The minimum native ISA is accepted by CUDA 11 drivers. The
-                // driver specializes this Ampere PTX for the actual target.
-                let mut emitter = Emitter::new(&spec.kernel, &names);
-                emitter.matrix = Some(&plan);
-                let ptx = ptx::Module {
-                    target: ptx::Target::Ampere,
-                    functions: vec![emit_function(ENTRY_NAME, routine, None, true, emitter)],
-                };
-                let native_matrix = ptx.has_mma();
-                if !native_matrix {
-                    return Err(CompileError("native lowering did not emit CUDA MMA".into()));
-                }
-                return Ok(CudaCode {
-                    ptx: ptx.render()?,
-                    native_matrix,
-                });
-            }
+        match compile_native(module, specialized, target, mode == MatrixMode::Vectorized) {
+            Ok(code) => return Ok(code),
             Err(error) if required => return Err(error),
             Err(_) => {}
         }
     }
     if required {
         return Err(CompileError(
-            "native CUDA MMA requires CUDA 11+, SM 8.0+, and a supported register tile kernel"
+            "native CUDA matrix lowering requires a supported CUDA target and register tile kernel"
                 .into(),
         ));
     }
     Ok(CudaCode {
         ptx: compile_scalar(module, specialized)?,
         native_matrix: false,
+        matrix_form: None,
     })
 }
 
-/// Report whether a prepared graph can use native CUDA warp MMA.
+fn compile_native(
+    module: &ValidatedModule,
+    specialized: &SpecializedKernel,
+    target: CudaTarget,
+    vectorized: bool,
+) -> Result<CudaCode> {
+    let kernel = &module.module().kernels[specialized.kernel_index];
+    matrix::Plan::select(&kernel.routine, &specialized.kernel, target, vectorized)?;
+    let lowered = if vectorized {
+        module
+            .lower_scalar_mem_tile_accesses(specialized.kernel_index, &specialized.constant_values)
+    } else {
+        module.lower_mem_tiles_for_matrices(specialized.kernel_index, &specialized.constant_values)
+    }
+    .map_err(|error| CompileError(error.to_string()))?
+    .ok_or_else(|| CompileError("CUDA matrix lowering needs memory tiles".into()))?;
+    let spec = lowered
+        .specialize_kernel(0, &specialized.constant_values)
+        .map_err(|error| CompileError(error.to_string()))?;
+    let routine = &lowered.module().kernels[0].routine;
+    let plan = matrix::Plan::select(routine, &spec.kernel, target, vectorized)?;
+    let names = BTreeMap::new();
+    let mut emitter = Emitter::new(&spec.kernel, &names);
+    emitter.matrix = Some(&plan);
+    let ptx = ptx::Module {
+        target: if target.supports_mma() {
+            ptx::Target::Ampere
+        } else {
+            ptx::Target::Volta
+        },
+        functions: vec![emit_function(ENTRY_NAME, routine, None, true, emitter)],
+    };
+    let matrix_form = ptx.matrix_form();
+    if matrix_form != Some(plan.form) {
+        return Err(CompileError(
+            "native lowering did not emit the selected CUDA matrix instruction".into(),
+        ));
+    }
+    Ok(CudaCode {
+        ptx: ptx.render()?,
+        native_matrix: matrix_form.is_some(),
+        matrix_form,
+    })
+}
+
+/// Report whether a prepared graph can use a native CUDA warp matrix form.
 pub fn can_use_cuda_mma(
     module: &ValidatedModule,
     spec: &SpecializedKernel,
     target: CudaTarget,
     vectorized: bool,
 ) -> bool {
-    target.supports_mma()
-        && verify_specialization(module, spec).is_ok()
-        && module
-            .module()
-            .kernels
-            .get(spec.kernel_index)
-            .is_some_and(|kernel| {
-                matrix::Plan::select(&kernel.routine, &spec.kernel, target.workgroup, vectorized)
-                    .is_ok()
-            })
+    cuda_matrix_form(module, spec, target, vectorized).is_some()
+}
+
+/// Predict the instruction family from the specialized graph and launch geometry.
+pub fn cuda_matrix_form(
+    module: &ValidatedModule,
+    spec: &SpecializedKernel,
+    target: CudaTarget,
+    vectorized: bool,
+) -> Option<CudaMatrixForm> {
+    if !target.supports_wmma() || verify_specialization(module, spec).is_err() {
+        return None;
+    }
+    let kernel = module.module().kernels.get(spec.kernel_index)?;
+    matrix::Plan::select(&kernel.routine, &spec.kernel, target, vectorized)
+        .ok()
+        .map(|plan| plan.form)
 }
 
 fn verify_specialization(module: &ValidatedModule, specialized: &SpecializedKernel) -> Result<()> {

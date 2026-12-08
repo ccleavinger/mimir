@@ -185,12 +185,20 @@ impl RoutineBuilder {
                                     accumulator,
                                     cuda_witness,
                                 } => {
-                                    if let Some(witness) = cuda_witness {
+                                    if let Some((witness, capability)) = cuda_witness {
                                         self.emit(ir::Instruction::RequireCapability {
-                                            capability: ir::CapabilityKind::MmaSync,
+                                            capability: *capability,
                                             witness: self.locals[witness].0,
                                         });
-                                        self.emit(ir::Instruction::RequireCudaMma);
+                                        self.emit(match capability {
+                                            ir::CapabilityKind::MmaSync => {
+                                                ir::Instruction::RequireCudaMma
+                                            }
+                                            ir::CapabilityKind::Wmma => {
+                                                ir::Instruction::RequireCudaWmma
+                                            }
+                                            _ => unreachable!("checked CUDA matrix witness"),
+                                        });
                                     }
                                     ir::ValueOp::MatMulAdd {
                                         a: self.locals[a].0,

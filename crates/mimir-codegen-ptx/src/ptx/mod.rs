@@ -283,7 +283,43 @@ impl Display for Label {
 #[derive(Clone, Copy)]
 pub enum Target {
     Baseline,
+    Volta,
     Ampere,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MatrixInput16 {
+    F16,
+    Bf16,
+}
+
+impl Display for MatrixInput16 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::F16 => "f16",
+            Self::Bf16 => "bf16",
+        })
+    }
+}
+
+pub enum WmmaInput {
+    F16([Register; 8]),
+    Bf16([Register; 4]),
+}
+
+impl WmmaInput {
+    fn operands(&self) -> (MatrixInput16, &[Register]) {
+        match self {
+            Self::F16(registers) => (MatrixInput16::F16, registers),
+            Self::Bf16(registers) => (MatrixInput16::Bf16, registers),
+        }
+    }
+}
+
+pub enum WmmaLoad {
+    A(WmmaInput),
+    B(WmmaInput),
+    C([Register; 8]),
 }
 
 pub enum Declaration {
@@ -327,6 +363,14 @@ pub enum Statement {
         address: Address,
         value: [Register; 4],
     },
+    LoadSharedF32Pair {
+        result: [Register; 2],
+        address: Address,
+    },
+    StoreSharedF32Pair {
+        address: Address,
+        value: [Register; 2],
+    },
     LoadMatrixX4 {
         result: [Register; 4],
         address: Address,
@@ -335,11 +379,28 @@ pub enum Statement {
         result: [Register; 2],
         address: Address,
     },
-    MmaM16N8K16F16 {
+    MmaM16N8K16 {
+        input: MatrixInput16,
         result: [Register; 4],
         a: [Register; 4],
         b: [Register; 2],
         c: [Register; 4],
+    },
+    WmmaM16N16K16 {
+        result: [Register; 8],
+        a: WmmaInput,
+        b: WmmaInput,
+        c: [Register; 8],
+    },
+    LoadWmmaM16N16K16 {
+        fragment: WmmaLoad,
+        address: Address,
+        stride: Value,
+    },
+    StoreWmmaM16N16K16 {
+        address: Address,
+        value: [Register; 8],
+        stride: Value,
     },
     Label(Label),
     Branch {
@@ -446,20 +507,52 @@ impl Statement {
                 tuple(out, value);
                 out.push_str(";\n");
             }
+            LoadSharedF32Pair { result, address } => {
+                checked(
+                    address.valid()
+                        && address.space() == Space::Shared
+                        && result.iter().all(|r| r.ty == Ty::F32),
+                    "ld.shared.v2.f32",
+                )?;
+                out.push_str("    ld.shared.v2.f32 ");
+                tuple(out, result);
+                writeln!(out, ", {address};").unwrap();
+            }
+            StoreSharedF32Pair { address, value } => {
+                checked(
+                    address.valid()
+                        && address.space() == Space::Shared
+                        && value.iter().all(|r| r.ty == Ty::F32),
+                    "st.shared.v2.f32",
+                )?;
+                write!(out, "    st.shared.v2.f32 {address}, ").unwrap();
+                tuple(out, value);
+                out.push_str(";\n");
+            }
             LoadMatrixX4 { result, address } => {
                 render_matrix_load(out, target, result, *address, false)?
             }
             LoadMatrixX2Transpose { result, address } => {
                 render_matrix_load(out, target, result, *address, true)?
             }
-            MmaM16N8K16F16 { result, a, b, c } => {
+            MmaM16N8K16 {
+                input,
+                result,
+                a,
+                b,
+                c,
+            } => {
                 checked(
                     matches!(target, Target::Ampere)
                         && result.iter().chain(c).all(|r| r.ty == Ty::F32)
                         && a.iter().chain(b).all(|r| r.ty == Ty::B32),
                     "mma.sync m16n8k16",
                 )?;
-                out.push_str("    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 ");
+                write!(
+                    out,
+                    "    mma.sync.aligned.m16n8k16.row.col.f32.{input}.{input}.f32 "
+                )
+                .unwrap();
                 for (i, registers) in [result.as_slice(), a, b, c].into_iter().enumerate() {
                     if i > 0 {
                         out.push_str(", ");
@@ -467,6 +560,90 @@ impl Statement {
                     tuple(out, registers);
                 }
                 out.push_str(";\n");
+            }
+            WmmaM16N16K16 { result, a, b, c } => {
+                let (input, a) = a.operands();
+                let (b_type, b) = b.operands();
+                checked(
+                    wmma_target(target, input)
+                        && input == b_type
+                        && a.iter().chain(b).all(|r| r.ty == Ty::B32)
+                        && result.iter().chain(c).all(|r| r.ty == Ty::F32),
+                    "wmma.mma m16n16k16",
+                )?;
+                out.push_str("    wmma.mma.sync.aligned.row.row.m16n16k16.f32.");
+                if input == MatrixInput16::Bf16 {
+                    out.push_str("bf16.bf16.");
+                }
+                out.push_str("f32 ");
+                for (i, registers) in [result.as_slice(), a, b, c].into_iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    tuple(out, registers);
+                }
+                out.push_str(";\n");
+            }
+            LoadWmmaM16N16K16 {
+                fragment,
+                address,
+                stride,
+            } => {
+                let (role, input) = match fragment {
+                    WmmaLoad::A(input) => ("a", Some(input)),
+                    WmmaLoad::B(input) => ("b", Some(input)),
+                    WmmaLoad::C(_) => ("c", None),
+                };
+                let space = address.space();
+                checked(
+                    wmma_target(target, MatrixInput16::F16) && wmma_memory(*address, *stride),
+                    "wmma.load address",
+                )?;
+                if let Some(input) = input {
+                    let (ty, registers) = input.operands();
+                    checked(
+                        wmma_target(target, ty) && registers.iter().all(|r| r.ty == Ty::B32),
+                        "wmma.load input",
+                    )?;
+                    write!(
+                        out,
+                        "    wmma.load.{role}.sync.aligned.row.m16n16k16.{space}.{ty} "
+                    )
+                    .unwrap();
+                    tuple(out, registers);
+                } else if let WmmaLoad::C(registers) = fragment {
+                    checked(
+                        registers.iter().all(|r| r.ty == Ty::F32),
+                        "wmma.load accumulator",
+                    )?;
+                    write!(
+                        out,
+                        "    wmma.load.c.sync.aligned.row.m16n16k16.{space}.f32 "
+                    )
+                    .unwrap();
+                    tuple(out, registers);
+                }
+                writeln!(out, ", {address}, {stride};").unwrap();
+            }
+            StoreWmmaM16N16K16 {
+                address,
+                value,
+                stride,
+            } => {
+                checked(
+                    wmma_target(target, MatrixInput16::F16)
+                        && wmma_memory(*address, *stride)
+                        && value.iter().all(|r| r.ty == Ty::F32),
+                    "wmma.store",
+                )?;
+                write!(
+                    out,
+                    "    wmma.store.d.sync.aligned.row.m16n16k16.{}.f32 {address}, ",
+                    address.space()
+                )
+                .unwrap();
+                tuple(out, value);
+                writeln!(out, ", {stride};").unwrap();
             }
             Label(label) => writeln!(out, "{label}:").unwrap(),
             Branch {
@@ -520,6 +697,17 @@ impl Statement {
         }
         Ok(())
     }
+}
+
+fn wmma_target(target: Target, input: MatrixInput16) -> bool {
+    matches!(target, Target::Ampere)
+        || matches!(target, Target::Volta) && input == MatrixInput16::F16
+}
+
+fn wmma_memory(address: Address, stride: Value) -> bool {
+    matches!(address.space(), Space::Global | Space::Shared)
+        && address.valid()
+        && stride.matches(Ty::U32)
 }
 
 fn render_matrix_load<const N: usize>(
@@ -587,16 +775,21 @@ pub struct Module {
 }
 
 impl Module {
-    pub fn has_mma(&self) -> bool {
+    pub fn matrix_form(&self) -> Option<crate::CudaMatrixForm> {
         self.functions
             .iter()
             .flat_map(|f| &f.body.statements)
-            .any(|s| matches!(s, Statement::MmaM16N8K16F16 { .. }))
+            .find_map(|statement| match statement {
+                Statement::MmaM16N8K16 { .. } => Some(crate::CudaMatrixForm::Mma),
+                Statement::WmmaM16N16K16 { .. } => Some(crate::CudaMatrixForm::Wmma),
+                _ => None,
+            })
     }
 
     pub fn render(&self) -> Result<String> {
         let mut out = match self.target {
             Target::Baseline => ".version 6.0\n.target sm_50\n.address_size 64\n\n",
+            Target::Volta => ".version 6.3\n.target sm_70\n.address_size 64\n\n",
             Target::Ampere => ".version 7.0\n.target sm_80\n.address_size 64\n\n",
         }
         .to_owned();
@@ -690,10 +883,22 @@ mod tests {
         let mut a = std::array::from_fn(|i| register(Ty::B32, i));
         let b = std::array::from_fn(|i| register(Ty::B32, i + 4));
         let c = std::array::from_fn(|i| register(Ty::F32, i + 6));
-        let mma = Statement::MmaM16N8K16F16 { result: c, a, b, c };
+        let mma = Statement::MmaM16N8K16 {
+            input: MatrixInput16::F16,
+            result: c,
+            a,
+            b,
+            c,
+        };
         assert!(mma.render(&mut out, Target::Baseline).is_err());
         a[0].ty = Ty::F32;
-        let invalid = Statement::MmaM16N8K16F16 { result: c, a, b, c };
+        let invalid = Statement::MmaM16N8K16 {
+            input: MatrixInput16::F16,
+            result: c,
+            a,
+            b,
+            c,
+        };
         assert!(invalid.render(&mut out, Target::Ampere).is_err());
         assert!(out.is_empty());
         mma.render(&mut out, Target::Ampere).unwrap();

@@ -7,6 +7,10 @@ pub struct CudaCapabilities {
 }
 
 impl CudaCapabilities {
+    pub fn supports_wmma(&self) -> bool {
+        self.compute_capability >= [7, 0] && self.driver_version >= 10000
+    }
+
     pub fn supports_mma_sync(&self) -> bool {
         self.compute_capability >= [8, 0] && self.driver_version >= 11000
     }
@@ -123,6 +127,9 @@ impl DeviceCapabilities {
             BackendCapabilities::Cuda(_) | BackendCapabilities::Vulkan(_) => {
                 let mut supported = vec![CapabilityKind::TileCopy];
                 if let BackendCapabilities::Cuda(c) = &self.backend {
+                    if self.native_matrix_implemented && c.supports_wmma() {
+                        supported.push(CapabilityKind::Wmma);
+                    }
                     if self.native_matrix_implemented && c.supports_mma_sync() {
                         supported.push(CapabilityKind::MmaSync);
                     }

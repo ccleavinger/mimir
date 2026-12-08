@@ -282,6 +282,9 @@ fn run_format<T: GpuScalar>(
                 Some(plan) if plan.matrix == mimir::MatrixLowering::CudaMma => {
                     ExecutionPath::CudaMma
                 }
+                Some(plan) if plan.matrix == mimir::MatrixLowering::CudaWmma => {
+                    ExecutionPath::CudaWmma
+                }
                 Some(plan) if plan.matrix == mimir::MatrixLowering::Cooperative => {
                     ExecutionPath::CooperativeGpu
                 }
@@ -561,7 +564,12 @@ mod tests {
             );
             for (index, candidate) in &native {
                 let prepared = fixture.device().prepare(candidate, &args).unwrap();
-                assert_eq!(prepared.lowering().unwrap().matrix, MatrixLowering::CudaMma);
+                let expected = if fixture.schedules[*index].0.name == "cuda-wmma-staged" {
+                    MatrixLowering::CudaWmma
+                } else {
+                    MatrixLowering::CudaMma
+                };
+                assert_eq!(prepared.lowering().unwrap().matrix, expected);
                 fixture.verify_candidate(*index).unwrap();
             }
             let mut invalid = native[0].1.clone();
@@ -579,6 +587,70 @@ mod tests {
             fixture.reference.verify(&output.to_vec().unwrap()).unwrap();
         }
     }
+    #[test]
+    #[ignore = "requires a CUDA SM 8.0+ device and driver"]
+    fn cuda_bf16_native_candidates_match_reference() {
+        let device = Backend::Cuda.device().unwrap();
+        let runtime = mimir::default_runtime().unwrap();
+        let variants = kernels::variants(
+            kernels::bf16::naive,
+            kernels::bf16::shared,
+            kernels::portable::bf16,
+        );
+        let mut rng = StdRng::seed_from_u64(0xbf16);
+        for shape in [
+            Shape::new(64, 64, 64).unwrap(),
+            Shape::new(33, 47, 29).unwrap(),
+        ] {
+            let mut input = |length| {
+                (0..length)
+                    .map(|_| BF16::from_f32(rng.random_range(-1.0..1.0)))
+                    .collect::<Vec<_>>()
+            };
+            let a = input(shape.m * shape.k);
+            let b = input(shape.k * shape.n);
+            let reference = Reference::new(
+                &a.iter().copied().map(BF16::to_f32).collect::<Vec<_>>(),
+                &b.iter().copied().map(BF16::to_f32).collect::<Vec<_>>(),
+                shape,
+            );
+            let a = GpuArray::from_slice_on(&device, &a).unwrap();
+            let b = GpuArray::from_slice_on(&device, &b).unwrap();
+            let schedules = variants[2].schedules(
+                &device,
+                BF16::TYPE,
+                &variants[1],
+                [shape.m, shape.n, shape.k],
+            );
+            let candidates = build_candidates(runtime, shape, &schedules).unwrap();
+            let mut tested = vec![];
+            for (candidate, (schedule, preference)) in candidates.iter().zip(&schedules) {
+                if !matches!(
+                    preference,
+                    LoweringPreference::RequireNativeMatrix
+                        | LoweringPreference::RequireNativeMatrixVectorized
+                ) {
+                    continue;
+                }
+                let output =
+                    GpuArray::from_slice_on(&device, &vec![f32::NAN; shape.output_len()]).unwrap();
+                let args = gemm_arguments(a.as_buffer(), b.as_buffer(), output.as_buffer(), shape);
+                let prepared = device.prepare(candidate, &args).unwrap();
+                let form = if schedule.name == "cuda-wmma-staged" {
+                    mimir::MatrixLowering::CudaWmma
+                } else {
+                    mimir::MatrixLowering::CudaMma
+                };
+                assert_eq!(prepared.lowering().unwrap().matrix, form);
+                unsafe { prepared.launch(&args).unwrap() };
+                reference.verify(&output.to_vec().unwrap()).unwrap();
+                tested.push(form);
+            }
+            assert!(tested.contains(&mimir::MatrixLowering::CudaMma));
+            assert!(tested.contains(&mimir::MatrixLowering::CudaWmma));
+        }
+    }
+
     #[test]
     #[ignore = "requires a CUDA or Vulkan compute device"]
     fn all_written_kernels_match_reference() {

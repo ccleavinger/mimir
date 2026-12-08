@@ -134,7 +134,7 @@ pub enum RegTileExpr {
         a: LocalId,
         b: LocalId,
         accumulator: LocalId,
-        cuda_witness: Option<LocalId>,
+        cuda_witness: Option<(LocalId, mimir_ir::flat::CapabilityKind)>,
     },
     Alias(LocalId),
 }

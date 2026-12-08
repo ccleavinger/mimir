@@ -49,6 +49,7 @@ pub enum MatrixLowering {
     Cooperative,
     DistributedScalar,
     CudaMma,
+    CudaWmma,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelLoweringPlan {

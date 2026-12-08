@@ -824,7 +824,9 @@ fn validate_routine<'a>(
                     ctx.scalar(*value)? == ctx.indexed(*buffer, *index, true)?,
                     "store element type mismatch",
                 )?,
-                Instruction::Barrier | Instruction::RequireCudaMma => {}
+                Instruction::Barrier
+                | Instruction::RequireCudaMma
+                | Instruction::RequireCudaWmma => {}
                 Instruction::Call {
                     result,
                     function,

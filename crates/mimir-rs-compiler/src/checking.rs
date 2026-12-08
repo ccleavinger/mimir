@@ -86,7 +86,11 @@ impl VisitMut for Normalize {
                 let original = view.clone();
                 *view = syn::parse_quote_spanned!(view.span()=> &(#original));
             }
-            syn::Expr::MethodCall(call) if call.method == "mma_f16_m16n8k16" => {
+            syn::Expr::MethodCall(call)
+                if ["mma_f16_m16n8k16", "mma_bf16_m16n8k16", "mma_f16_m16n16k16"]
+                    .iter()
+                    .any(|name| call.method == *name) =>
+            {
                 for argument in &mut call.args {
                     let original = argument.clone();
                     *argument = syn::parse_quote_spanned!(argument.span()=> &(#original));

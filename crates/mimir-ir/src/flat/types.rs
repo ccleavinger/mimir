@@ -473,6 +473,8 @@ pub enum Instruction {
     /// The selected routine requires CUDA warp MMA. A reachable marker cannot
     /// be lowered by scalar emulation.
     RequireCudaMma,
+    /// The selected routine requires CUDA WMMA fragments.
+    RequireCudaWmma,
 }
 
 impl Instruction {
@@ -509,7 +511,7 @@ impl Instruction {
                 value,
             } => vec![buffer, index, value],
             Self::Call { arguments, .. } => arguments.iter_mut().collect(),
-            Self::Barrier | Self::RequireCudaMma => vec![],
+            Self::Barrier | Self::RequireCudaMma | Self::RequireCudaWmma => vec![],
         }
     }
 
@@ -535,7 +537,7 @@ impl Instruction {
                 value,
             } => vec![*buffer, *index, *value],
             Self::Call { arguments, .. } => arguments.clone(),
-            Self::Barrier | Self::RequireCudaMma => vec![],
+            Self::Barrier | Self::RequireCudaMma | Self::RequireCudaWmma => vec![],
         }
     }
 }
