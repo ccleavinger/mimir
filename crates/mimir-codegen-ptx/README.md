@@ -22,6 +22,13 @@ transitive device calls with scalar or void returns. Calls use native PTX
 functions and are supported in loop headers. Unreachable structural blocks emit
 `trap`. Specializations are checked against the module before emission.
 
+The internal `ptx` module builds functions, declarations, and instructions before
+serializing them to PTX. Scalar forms in `ptx/scalar.rs` encode the operand count
+and types for the subset Mimir emits. Matrix instructions use fixed-size register
+tuples and check the target and operand classes. CUDA's native matrix flag is
+derived from the emitted MMA instructions. Lowering still selects the instruction
+sequence and checks the IR requirements for using warp MMA.
+
 ## Output and ABI
 
 - Scalar `compile` emits deterministic PTX 6.0 targeting `sm_50`. Target-aware

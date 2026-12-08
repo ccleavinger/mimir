@@ -15,28 +15,19 @@ impl Emitter<'_> {
                 destination,
                 destination_index,
             } => {
-                let (src, element, src_space) = self.address(*source, *source_index);
-                let (dst, _, dst_space) = self.address(*destination, *destination_index);
+                let (src, element) = self.address(*source, *source_index);
+                let (dst, _) = self.address(*destination, *destination_index);
                 let bits = if element.is_low_precision() {
-                    "b16"
+                    Ty::B16
                 } else {
-                    "b32"
+                    Ty::B32
                 };
-                let value = self.calc(
-                    &format!("ld.{}.{}", space_name(src_space), bits),
-                    bits,
-                    &[&format!("[{src}]")],
-                );
-                writeln!(
-                    self.out,
-                    "    st.{}.{bits} [{dst}], {value};",
-                    space_name(dst_space)
-                )
-                .unwrap();
+                let value = self.load_value(bits, src, bits);
+                self.store(bits, dst, value);
             }
-            Instruction::Barrier => self.out.push_str("    bar.sync 0;\n"),
+            Instruction::Barrier => self.push(Statement::Barrier),
             Instruction::Value { result, op } => {
-                let dest = format!("%v{}", result.0);
+                let dest = self.value_register(*result);
                 match op {
                     ValueOp::MatFill { .. }
                     | ValueOp::MatLoad { .. }
@@ -49,149 +40,110 @@ impl Emitter<'_> {
                         let (source, _) = self.operand(*value);
                         let (lane, _) = self.operand(*index);
                         self.emit(
-                            "shfl.sync.idx.b32",
-                            &dest,
-                            &[&source, &lane, "31", "0xffffffff"],
+                            ptx::SHUFFLE_INDEX,
+                            dest,
+                            [source, lane, uint(31), uint(u32::MAX)],
                         );
                     }
-                    ValueOp::Copy(src) => self.copy(&dest, *src),
-                    ValueOp::Binary { op, lhs, rhs } => self.binary(&dest, *op, *lhs, *rhs),
+                    ValueOp::Copy(src) => self.copy(dest, *src),
+                    ValueOp::Binary { op, lhs, rhs } => self.binary(dest, *op, *lhs, *rhs),
                     ValueOp::Unary { op, value } => {
-                        let (src, ty) = self.operand(*value);
+                        let (src, _) = self.operand(*value);
                         let code = match op {
-                            UnaryOp::Not => "not.pred".into(),
-                            UnaryOp::Neg => format!("neg.{}", register_type(ty)),
+                            UnaryOp::Not => ptx::NOT_PRED,
+                            UnaryOp::Neg => ptx::neg(dest.ty),
                         };
-                        self.emit(&code, &dest, &[&src]);
+                        self.emit(code, dest, [src]);
                     }
                     ValueOp::Cast { value, to } => {
                         let (src, from) = self.operand(*value);
                         let Type::Scalar(from) = from else {
                             unreachable!()
                         };
-                        let code = if from == *to
-                            || (from.is_float() && to.is_float())
-                            || (from.is_integer() && to.is_integer())
-                        {
-                            format!("mov.{}", suffix(*to))
-                        } else {
-                            let rounding = if to.is_float() { "rn" } else { "rzi" };
-                            format!("cvt.{rounding}.{}.{}", suffix(*to), suffix(from))
-                        };
-                        if from.is_integer() && to.is_low_precision() {
-                            // Round the intermediate f32 to odd, avoiding a
-                            // second-rounding error at a bf16 midpoint.
-                            let rounded =
-                                self.calc(&format!("cvt.rz.f32.{}", suffix(from)), "f32", &[&src]);
-                            let back = self.calc(
-                                &format!("cvt.rzi.{}.f32", suffix(from)),
-                                suffix(from),
-                                &[&rounded],
-                            );
-                            let inexact = self.calc(
-                                &format!("setp.ne.{}", suffix(from)),
-                                "pred",
-                                &[&src, &back],
-                            );
-                            let bits = self.calc("mov.b32", "b32", &[&rounded]);
-                            let odd = self.calc("or.b32", "b32", &[&bits, "1"]);
-                            let selected = self.calc("selp.b32", "b32", &[&odd, &bits, &inexact]);
-                            self.emit("mov.b32", &dest, &[&selected]);
-                        } else {
-                            self.emit(&code, &dest, &[&src]);
-                        }
+                        self.cast(dest, src, from, *to);
                     }
                     ValueOp::Builtin { builtin, axis } => {
                         let axis = match axis {
-                            Axis::X => "x",
-                            Axis::Y => "y",
-                            Axis::Z => "z",
+                            Axis::X => ptx::Axis::X,
+                            Axis::Y => ptx::Axis::Y,
+                            Axis::Z => ptx::Axis::Z,
                         };
-                        if *builtin == Builtin::SubgroupLocalId {
-                            self.emit("mov.u32", &dest, &["%laneid"]);
-                            return;
-                        }
-                        let reg = match builtin {
-                            Builtin::GlobalId | Builtin::LocalId => "tid",
-                            Builtin::WorkgroupId => "ctaid",
-                            Builtin::WorkgroupSize => "ntid",
-                            Builtin::SubgroupLocalId => unreachable!(),
+                        let source = match builtin {
+                            Builtin::GlobalId | Builtin::LocalId => Special::Thread(axis),
+                            Builtin::WorkgroupId => Special::Block(axis),
+                            Builtin::WorkgroupSize => Special::BlockSize(axis),
+                            Builtin::SubgroupLocalId => Special::Lane,
                         };
-                        self.emit("mov.u32", &dest, &[&format!("%{reg}.{axis}")]);
+                        self.push(Statement::ReadSpecial(dest, source));
                         if *builtin == Builtin::GlobalId {
-                            let group = self.calc("mov.u32", "u32", &[&format!("%ctaid.{axis}")]);
-                            let size = self.calc("mov.u32", "u32", &[&format!("%ntid.{axis}")]);
-                            self.emit("mad.lo.u32", &dest, &[&group, &size, &dest]);
+                            let group = self.read_special(Special::Block(axis));
+                            let size = self.read_special(Special::BlockSize(axis));
+                            self.emit(ptx::MAD_LO_U32, dest, [group, size, dest.into()]);
                         }
                     }
                     ValueOp::Load { buffer, index } => {
-                        let (ptr, element, space) = self.address(*buffer, *index);
+                        let (address, element) = self.address(*buffer, *index);
                         if element.is_low_precision() {
-                            let raw = self.calc(
-                                &format!("ld.{}.b16", space_name(space)),
-                                "b16",
-                                &[&format!("[{ptr}]")],
-                            );
-                            let decoded = self.decode_low(&raw, element);
-                            self.emit("mov.f32", &dest, &[&decoded]);
+                            let raw = self.load_value(Ty::B16, address, Ty::B16);
+                            let decoded = self.decode_low(raw, element);
+                            self.emit(ptx::mov(Ty::F32), dest, [decoded]);
                         } else if element == ScalarType::Bool {
-                            let raw = self.calc(
-                                &format!("ld.{}.u32", space_name(space)),
-                                "u32",
-                                &[&format!("[{ptr}]")],
-                            );
-                            self.emit("setp.ne.u32", &dest, &[&raw, "0"]);
+                            let raw = self.load_value(Ty::U32, address, Ty::U32);
+                            self.emit(ptx::compare(Comparison::Ne, Ty::U32), dest, [raw, uint(0)]);
                         } else {
-                            self.emit(
-                                &format!("ld.{}.{}", space_name(space), suffix(element)),
-                                &dest,
-                                &[&format!("[{ptr}]")],
-                            );
+                            self.load(suffix(element), address, dest);
                         }
                     }
                     ValueOp::UnaryIntrinsic { op, value } => {
                         let (a, _) = self.operand(*value);
-                        let r = self.unary_math(*op, &a);
-                        self.emit("mov.f32", &dest, &[&r]);
+                        let r = self.unary_math(*op, a);
+                        self.emit(ptx::mov(Ty::F32), dest, [r]);
                     }
                     ValueOp::BinaryIntrinsic { op, args } => {
-                        let (a, ty) = self.operand(args[0]);
+                        let (a, _) = self.operand(args[0]);
                         let (b, _) = self.operand(args[1]);
                         let r = match op {
-                            BinaryIntrinsic::Min | BinaryIntrinsic::Max => self.calc(
-                                &format!(
-                                    "{}.{}",
-                                    if *op == BinaryIntrinsic::Min {
-                                        "min"
-                                    } else {
-                                        "max"
-                                    },
-                                    register_type(ty)
-                                ),
-                                register_type(ty),
-                                &[&a, &b],
-                            ),
-                            BinaryIntrinsic::Atan2 => self.atan2(&a, &b),
-                            BinaryIntrinsic::Pow => self.pow(&a, &b),
+                            BinaryIntrinsic::Min | BinaryIntrinsic::Max => {
+                                let operation = if *op == BinaryIntrinsic::Min {
+                                    Arithmetic::Min
+                                } else {
+                                    Arithmetic::Max
+                                };
+                                self.calc(ptx::arithmetic(operation, dest.ty), dest.ty, [a, b])
+                            }
+                            BinaryIntrinsic::Atan2 => self.atan2(a, b),
+                            BinaryIntrinsic::Pow => self.pow(a, b),
                         };
-                        self.emit(&format!("mov.{}", register_type(ty)), &dest, &[&r]);
+                        self.emit(ptx::mov(dest.ty), dest, [r]);
                     }
                     ValueOp::TernaryIntrinsic { op, args } => {
-                        let (a, ty) = self.operand(args[0]);
+                        let (a, _) = self.operand(args[0]);
                         let (b, _) = self.operand(args[1]);
                         let (c, _) = self.operand(args[2]);
-                        let ty = register_type(ty);
                         match op {
                             TernaryIntrinsic::Clamp => {
-                                let lo = self.calc(&format!("max.{ty}"), ty, &[&a, &b]);
-                                self.emit(&format!("min.{ty}"), &dest, &[&lo, &c]);
+                                let lo = self.calc(
+                                    ptx::arithmetic(Arithmetic::Max, dest.ty),
+                                    dest.ty,
+                                    [a, b],
+                                );
+                                self.emit(ptx::arithmetic(Arithmetic::Min, dest.ty), dest, [lo, c]);
                             }
-                            TernaryIntrinsic::Fma => self.emit("fma.rn.f32", &dest, &[&a, &b, &c]),
+                            TernaryIntrinsic::Fma => self.emit(ptx::FMA_F32, dest, [a, b, c]),
                             TernaryIntrinsic::Mix => {
-                                let inv = self.calc("sub.rn.f32", "f32", &[&float(1.0), &c]);
-                                let left = self.calc("mul.rn.f32", "f32", &[&a, &inv]);
-                                let right = self.calc("mul.rn.f32", "f32", &[&b, &c]);
-                                self.emit("add.rn.f32", &dest, &[&left, &right]);
+                                let mul = ptx::arithmetic(Arithmetic::Mul, Ty::F32);
+                                let inv = self.calc(
+                                    ptx::arithmetic(Arithmetic::Sub, Ty::F32),
+                                    Ty::F32,
+                                    [float(1.0), c],
+                                );
+                                let left = self.calc(mul, Ty::F32, [a, inv]);
+                                let right = self.calc(mul, Ty::F32, [b, c]);
+                                self.emit(
+                                    ptx::arithmetic(Arithmetic::Add, Ty::F32),
+                                    dest,
+                                    [left, right],
+                                );
                             }
                         }
                     }
@@ -206,9 +158,9 @@ impl Emitter<'_> {
                                 | ValueOp::SubgroupShuffle { .. }
                         )
                     {
-                        let encoded = self.encode_low(&dest, ty);
-                        let decoded = self.decode_low(&encoded, ty);
-                        self.emit("mov.f32", &dest, &[&decoded]);
+                        let encoded = self.encode_low(dest.into(), ty);
+                        let decoded = self.decode_low(encoded, ty);
+                        self.emit(ptx::mov(Ty::F32), dest, [decoded]);
                     }
                 }
             }
@@ -217,54 +169,84 @@ impl Emitter<'_> {
                 index,
                 value,
             } => {
-                let (ptr, element, space) = self.address(*buffer, *index);
+                let (address, element) = self.address(*buffer, *index);
                 let (mut src, _) = self.operand(*value);
                 let ty = if element.is_low_precision() {
-                    src = self.encode_low(&src, element);
-                    "b16"
+                    src = self.encode_low(src, element);
+                    Ty::B16
                 } else if element == ScalarType::Bool {
-                    src = self.calc("selp.u32", "u32", &["1", "0", &src]);
-                    "u32"
+                    src = self.calc(ptx::select(Ty::U32), Ty::U32, [uint(1), uint(0), src]);
+                    Ty::U32
                 } else {
                     suffix(element)
                 };
-                writeln!(
-                    self.out,
-                    "    st.{}.{ty} [{ptr}], {src};",
-                    space_name(space)
-                )
-                .unwrap();
+                self.store(ty, address, src);
             }
             Instruction::Call {
                 result, arguments, ..
             } => {
                 let instance = &self.spec.calls[&(block, index)];
                 let name = self.functions[instance].clone();
-                // A scope gives each call independent parameter storage.
-                self.out.push_str("    {\n");
-                let mut names = Vec::new();
-                for (i, argument) in arguments.iter().enumerate() {
-                    let (_, ty) = self.operand(*argument);
-                    let name = format!("arg{i}");
-                    writeln!(self.out, "    .param .{} {name};", abi_type(ty)).unwrap();
-                    self.store_parameter(&name, *argument);
-                    names.push(name);
-                }
-                if let Some(result) = result {
-                    let ty = self.types[result];
-                    writeln!(self.out, "    .param .{} returned;", abi_type(ty)).unwrap();
-                    writeln!(
-                        self.out,
-                        "    call.uni (returned), {name}, ({});",
-                        names.join(", ")
-                    )
-                    .unwrap();
-                    self.load_parameter(&format!("%v{}", result.0), "returned", ty);
-                } else {
-                    writeln!(self.out, "    call.uni {name}, ({});", names.join(", ")).unwrap();
-                }
-                self.out.push_str("    }\n");
+                let arguments = arguments
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &argument)| {
+                        let start = self.body.statements.len();
+                        let ty = self.store_parameter(Parameter::Argument(i), argument);
+                        (ty, self.body.statements.split_off(start))
+                    })
+                    .collect();
+                let result = result.map(|id| {
+                    let ty = self.types[&id];
+                    let start = self.body.statements.len();
+                    self.load_parameter(self.value_register(id), Parameter::CallResult, ty);
+                    (abi_type(ty), self.body.statements.split_off(start))
+                });
+                self.push(Statement::Call {
+                    name,
+                    arguments,
+                    result,
+                });
             }
+        }
+    }
+
+    fn cast(&mut self, dest: Register, src: Value, from: ScalarType, to: ScalarType) {
+        let source = suffix(from);
+        let target = suffix(to);
+        if from.is_integer() && to.is_low_precision() {
+            // Round the intermediate f32 to odd, avoiding a second-rounding
+            // error at a bf16 midpoint.
+            let rounded = self.calc(
+                ptx::convert(Rounding::Zero, Ty::F32, source),
+                Ty::F32,
+                [src],
+            );
+            let back = self.calc(
+                ptx::convert(Rounding::IntegerZero, source, Ty::F32),
+                source,
+                [rounded],
+            );
+            let inexact = self.calc(ptx::compare(Comparison::Ne, source), Ty::Pred, [src, back]);
+            let bits = self.calc(ptx::mov(Ty::B32), Ty::B32, [rounded]);
+            let odd = self.calc(ptx::OR_B32, Ty::B32, [bits, uint(1)]);
+            let selected = self.calc(ptx::select(Ty::B32), Ty::B32, [odd, bits, inexact]);
+            self.emit(ptx::mov(Ty::B32), dest, [selected]);
+        } else {
+            let code = if from == to
+                || (from.is_float() && to.is_float())
+                || (from.is_integer() && to.is_integer())
+            {
+                ptx::mov(target)
+            } else {
+                let rounding = if to.is_float() {
+                    Rounding::Nearest
+                } else {
+                    Rounding::IntegerZero
+                };
+                ptx::convert(rounding, target, source)
+            };
+            self.emit(code, dest, [src]);
         }
     }
 }

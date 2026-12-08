@@ -2,68 +2,50 @@ use super::*;
 use crate::matrix::View;
 
 impl Emitter<'_> {
-    pub(super) fn fragment_type(role: MatrixRole) -> (&'static str, u32) {
+    pub(super) fn fragment_type(role: MatrixRole) -> (Ty, usize) {
         match role {
-            MatrixRole::MatrixA => ("b32", 4),
-            MatrixRole::MatrixB => ("b32", 2),
-            MatrixRole::Accumulator => ("f32", 4),
+            MatrixRole::MatrixA => (Ty::B32, 4),
+            MatrixRole::MatrixB => (Ty::B32, 2),
+            MatrixRole::Accumulator => (Ty::F32, 4),
         }
     }
 
-    pub(super) fn fragment_register(id: ValueId, slot: u32) -> String {
-        format!("%v{}_{slot}", id.0)
+    pub(super) fn fragment_register(id: ValueId, role: MatrixRole, slot: usize) -> Register {
+        Register {
+            id: RegisterId::Fragment(id.0, slot),
+            ty: Self::fragment_type(role).0,
+        }
     }
 
-    fn fragment_tuple(id: ValueId, slots: u32) -> String {
-        let registers: Vec<_> = (0..slots)
-            .map(|slot| Self::fragment_register(id, slot))
-            .collect();
-        format!("{{{}}}", registers.join(", "))
+    fn fragments<const N: usize>(id: ValueId, role: MatrixRole) -> [Register; N] {
+        std::array::from_fn(|slot| Self::fragment_register(id, role, slot))
     }
 
-    fn matrix_view_index(&mut self, view: &View, row: &str, column: &str) -> String {
-        let mut index = "0".to_string();
+    fn matrix_address(&mut self, view: &View, row: Value, column: Value) -> Address {
+        let mut index = uint(0);
         for (coordinate, stride) in &view.offset {
             let (coordinate, _) = self.operand(*coordinate);
             let (stride, _) = self.operand(*stride);
-            index = self.calc("mad.lo.u32", "u32", &[&coordinate, &stride, &index]);
+            index = self.calc(ptx::MAD_LO_U32, Ty::U32, [coordinate, stride, index]);
         }
         for (coordinate, stride) in [row, column].into_iter().zip(view.strides) {
             let (stride, _) = self.operand(stride);
-            index = self.calc("mad.lo.u32", "u32", &[coordinate, &stride, &index]);
+            index = self.calc(ptx::MAD_LO_U32, Ty::U32, [coordinate, stride, index]);
         }
-        index
-    }
-
-    fn matrix_address(&mut self, view: &View, row: &str, column: &str) -> (String, AddressSpace) {
-        let index = self.matrix_view_index(view, row, column);
         let (base, ty) = self.operand(view.buffer);
         let Type::Buffer { element, space, .. } = ty else {
             unreachable!("validated tile buffer")
         };
-        let offset = self.calc(
-            "mul.wide.u32",
-            "u64",
-            &[&index, &element.storage_bytes().to_string()],
-        );
-        let generic = self.calc("add.u64", "u64", &[&base, &offset]);
-        (
-            self.calc(
-                &format!("cvta.to.{}.u64", space_name(space)),
-                "u64",
-                &[&generic],
-            ),
-            space,
-        )
+        self.address_of_element(base, index, element, ptx_space(space))
     }
 
-    fn warp_column(&mut self) -> String {
+    fn warp_column(&mut self) -> Value {
         if self.matrix.expect("matrix plan").warps == 1 {
-            return "0".to_string();
+            return uint(0);
         }
-        let thread = self.calc("mov.u32", "u32", &["%tid.x"]);
-        let warp = self.calc("shr.u32", "u32", &[&thread, "5"]);
-        self.calc("shl.b32", "u32", &[&warp, "3"])
+        let thread = self.read_special(Special::Thread(ptx::Axis::X));
+        let warp = self.calc(ptx::SHR_U32, Ty::U32, [thread, uint(5)]);
+        self.calc(ptx::SHL_B32, Ty::U32, [warp, uint(3)])
     }
 
     fn load_multiplicand(&mut self, operand: Operand, id: ValueId, role: MatrixRole) {
@@ -72,33 +54,48 @@ impl Emitter<'_> {
             .expect("matrix plan")
             .view(operand)
             .expect("checked view");
-        let lane = self.calc("mov.u32", "u32", &["%laneid"]);
-        let row = self.calc("and.b32", "u32", &[&lane, "15"]);
-        let (column, opcode, slots) = if role == MatrixRole::MatrixA {
+        let lane = self.read_special(Special::Lane);
+        let row = self.calc(ptx::AND_B32, Ty::U32, [lane, uint(15)]);
+        let column = if role == MatrixRole::MatrixA {
             // Lane octets address the top-left, bottom-left, top-right and
             // bottom-right 8×8 matrices, in A fragment register order.
-            let half = self.calc("and.b32", "u32", &[&lane, "16"]);
-            (
-                self.calc("shr.u32", "u32", &[&half, "1"]),
-                "ldmatrix.sync.aligned.m8n8.x4.shared.b16",
-                4,
-            )
+            let half = self.calc(ptx::AND_B32, Ty::U32, [lane, uint(16)]);
+            self.calc(ptx::SHR_U32, Ty::U32, [half, uint(1)])
         } else {
             // The two row-major K panels are transposed into B's column
             // fragments. Each warp reads its own eight columns.
-            (
-                self.warp_column(),
-                "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16",
-                2,
-            )
+            self.warp_column()
         };
-        let (address, _) = self.matrix_address(&view, &row, &column);
-        let address = self.calc("cvt.u32.u64", "u32", &[&address]);
-        self.emit(
-            opcode,
-            &Self::fragment_tuple(id, slots),
-            &[&format!("[{address}]")],
+        let address = self.matrix_address(&view, row, column);
+        let Address::Memory {
+            space: Space::Shared,
+            base,
+            offset,
+        } = address
+        else {
+            unreachable!("validated shared matrix view")
+        };
+        let base = self.calc(
+            ptx::convert(Rounding::None, Ty::U32, Ty::U64),
+            Ty::U32,
+            [base.into()],
         );
+        let address = Address::Memory {
+            space: Space::Shared,
+            base: base.register(),
+            offset,
+        };
+        self.push(if role == MatrixRole::MatrixA {
+            Statement::LoadMatrixX4 {
+                result: Self::fragments(id, role),
+                address,
+            }
+        } else {
+            Statement::LoadMatrixX2Transpose {
+                result: Self::fragments(id, role),
+                address,
+            }
+        });
     }
 
     fn transfer_accumulator(&mut self, operand: Operand, id: ValueId, store: bool) {
@@ -107,30 +104,26 @@ impl Emitter<'_> {
             .expect("matrix plan")
             .view(operand)
             .expect("checked view");
-        let lane = self.calc("mov.u32", "u32", &["%laneid"]);
-        let row = self.calc("shr.u32", "u32", &[&lane, "2"]);
-        let thread = self.calc("and.b32", "u32", &[&lane, "3"]);
+        let lane = self.read_special(Special::Lane);
+        let row = self.calc(ptx::SHR_U32, Ty::U32, [lane, uint(2)]);
+        let thread = self.calc(ptx::AND_B32, Ty::U32, [lane, uint(3)]);
         let warp_col = self.warp_column();
-        let column = self.calc("mad.lo.u32", "u32", &[&thread, "2", &warp_col]);
-        let second_row = self.calc("add.u32", "u32", &[&row, "8"]);
+        let column = self.calc(ptx::MAD_LO_U32, Ty::U32, [thread, uint(2), warp_col]);
+        let second_row = self.calc(
+            ptx::arithmetic(Arithmetic::Add, Ty::U32),
+            Ty::U32,
+            [row, uint(8)],
+        );
         for (pair, row) in [row, second_row].into_iter().enumerate() {
-            let (address, space) = self.matrix_address(&view, &row, &column);
+            let address = self.matrix_address(&view, row, column);
             for slot in 0..2 {
-                let register = Self::fragment_register(id, (pair * 2 + slot) as u32);
-                let offset = slot * 4;
-                let space = space_name(space);
+                let register =
+                    Self::fragment_register(id, MatrixRole::Accumulator, pair * 2 + slot);
+                let address = address.with_offset(slot as u32 * 4);
                 if store {
-                    writeln!(
-                        self.out,
-                        "    st.{space}.f32 [{address}+{offset}], {register};"
-                    )
-                    .unwrap();
+                    self.store(Ty::F32, address, register.into());
                 } else {
-                    self.emit(
-                        &format!("ld.{space}.f32"),
-                        &register,
-                        &[&format!("[{address}+{offset}]")],
-                    );
+                    self.load(Ty::F32, address, register);
                 }
             }
         }
@@ -158,9 +151,9 @@ impl Emitter<'_> {
                         let (value, _) = self.operand(*value);
                         for slot in 0..4 {
                             self.emit(
-                                "mov.f32",
-                                &Self::fragment_register(*result, slot),
-                                &[&value],
+                                ptx::mov(Ty::F32),
+                                Self::fragment_register(*result, role, slot),
+                                [value],
                             );
                         }
                     }
@@ -173,23 +166,20 @@ impl Emitter<'_> {
                         b: Operand::Value(b),
                         accumulator: Operand::Value(c),
                     } => {
-                        self.emit(
-                            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32",
-                            &Self::fragment_tuple(*result, 4),
-                            &[
-                                &Self::fragment_tuple(*a, 4),
-                                &Self::fragment_tuple(*b, 2),
-                                &Self::fragment_tuple(*c, 4),
-                            ],
-                        );
+                        self.push(Statement::MmaM16N8K16F16 {
+                            result: Self::fragments(*result, MatrixRole::Accumulator),
+                            a: Self::fragments(*a, MatrixRole::MatrixA),
+                            b: Self::fragments(*b, MatrixRole::MatrixB),
+                            c: Self::fragments(*c, MatrixRole::Accumulator),
+                        });
                     }
                     ValueOp::Copy(Operand::Value(src)) => {
                         let (ty, slots) = Self::fragment_type(role);
                         for slot in 0..slots {
                             self.emit(
-                                &format!("mov.{ty}"),
-                                &Self::fragment_register(*result, slot),
-                                &[&Self::fragment_register(*src, slot)],
+                                ptx::mov(ty),
+                                Self::fragment_register(*result, role, slot),
+                                [Self::fragment_register(*src, role, slot).into()],
                             );
                         }
                     }
@@ -208,69 +198,120 @@ impl Emitter<'_> {
         let destination = plan.view(destination).expect("checked vector destination");
         let (rows, _) = self.operand(source.shape[0]);
         let (columns, _) = self.operand(source.shape[1]);
-        let (source_base, _) = self.matrix_address(&source, "0", "0");
-        let (destination_base, _) = self.matrix_address(&destination, "0", "0");
-        let mask = self.calc("or.b64", "u64", &[&source_base, &destination_base]);
-        let low_bits = self.calc("and.b64", "u64", &[&mask, "15"]);
-        let bad_base = self.calc("setp.ne.u64", "pred", &[&low_bits, "0"]);
+        let source_base = self.matrix_address(&source, uint(0), uint(0)).base();
+        let destination_base = self.matrix_address(&destination, uint(0), uint(0)).base();
+        let mask = self.calc(
+            ptx::OR_B64,
+            Ty::U64,
+            [source_base.into(), destination_base.into()],
+        );
+        let low_bits = self.calc(ptx::AND_B64, Ty::U64, [mask, uint(15)]);
+        let bad_base = self.calc(
+            ptx::compare(Comparison::Ne, Ty::U64),
+            Ty::Pred,
+            [low_bits, uint(0)],
+        );
         let scalar = self.label();
         let done = self.label();
-        writeln!(self.out, "    @{bad_base} bra.uni {scalar};").unwrap();
+        self.branch(scalar, Some(bad_base), true);
         for value in [source.strides[0], destination.strides[0], source.shape[1]] {
             let (value, _) = self.operand(value);
-            let bits = self.calc("and.b32", "u32", &[&value, "7"]);
-            let unaligned = self.calc("setp.ne.u32", "pred", &[&bits, "0"]);
-            writeln!(self.out, "    @{unaligned} bra.uni {scalar};").unwrap();
+            let bits = self.calc(ptx::AND_B32, Ty::U32, [value, uint(7)]);
+            let unaligned = self.calc(
+                ptx::compare(Comparison::Ne, Ty::U32),
+                Ty::Pred,
+                [bits, uint(0)],
+            );
+            self.branch(scalar, Some(unaligned), true);
         }
         for value in [source.strides[1], destination.strides[1]] {
             let (value, _) = self.operand(value);
-            let noncontiguous = self.calc("setp.ne.u32", "pred", &[&value, "1"]);
-            writeln!(self.out, "    @{noncontiguous} bra.uni {scalar};").unwrap();
+            let noncontiguous = self.calc(
+                ptx::compare(Comparison::Ne, Ty::U32),
+                Ty::Pred,
+                [value, uint(1)],
+            );
+            self.branch(scalar, Some(noncontiguous), true);
         }
-        let vectors = self.calc("shr.u32", "u32", &[&columns, "3"]);
-        self.copy_loop(&source, &destination, &rows, &vectors, true);
-        writeln!(self.out, "    bra.uni {done};\n{scalar}:").unwrap();
-        self.copy_loop(&source, &destination, &rows, &columns, false);
-        writeln!(self.out, "{done}:").unwrap();
+        let vectors = self.calc(ptx::SHR_U32, Ty::U32, [columns, uint(3)]);
+        self.copy_loop(&source, &destination, rows, vectors, true);
+        self.branch(done, None, true);
+        self.mark(scalar);
+        self.copy_loop(&source, &destination, rows, columns, false);
+        self.mark(done);
     }
 
     fn copy_loop(
         &mut self,
         source: &View,
         destination: &View,
-        rows: &str,
-        columns: &str,
+        rows: Value,
+        columns: Value,
         vector: bool,
     ) {
         let head = self.label();
         let done = self.label();
-        let total = self.calc("mul.lo.u32", "u32", &[rows, columns]);
-        let index = self.calc("mov.u32", "u32", &["%tid.x"]);
-        let threads = self.calc("mov.u32", "u32", &["%ntid.x"]);
-        writeln!(self.out, "{head}:").unwrap();
-        let finished = self.calc("setp.ge.u32", "pred", &[&index, &total]);
-        writeln!(self.out, "    @{finished} bra {done};").unwrap();
-        let row = self.calc("div.u32", "u32", &[&index, columns]);
-        let col = self.calc("rem.u32", "u32", &[&index, columns]);
+        let total = self.calc(
+            ptx::arithmetic(Arithmetic::Mul, Ty::U32),
+            Ty::U32,
+            [rows, columns],
+        );
+        let index = self.read_special(Special::Thread(ptx::Axis::X));
+        let threads = self.read_special(Special::BlockSize(ptx::Axis::X));
+        self.mark(head);
+        let finished = self.calc(
+            ptx::compare(Comparison::Ge, Ty::U32),
+            Ty::Pred,
+            [index, total],
+        );
+        self.branch(done, Some(finished), false);
+        let row = self.calc(
+            ptx::arithmetic(Arithmetic::Div, Ty::U32),
+            Ty::U32,
+            [index, columns],
+        );
+        let col = self.calc(
+            ptx::arithmetic(Arithmetic::Rem, Ty::U32),
+            Ty::U32,
+            [index, columns],
+        );
         let col = if vector {
-            self.calc("shl.b32", "u32", &[&col, "3"])
+            self.calc(ptx::SHL_B32, Ty::U32, [col, uint(3)])
         } else {
             col
         };
-        let (src, _) = self.matrix_address(source, &row, &col);
-        let (dst, _) = self.matrix_address(destination, &row, &col);
+        let src = self.matrix_address(source, row, col);
+        let dst = self.matrix_address(destination, row, col);
         if vector {
-            let words: Vec<_> = (0..4).map(|_| self.temp("b32")).collect();
-            let registers = format!("{{{}}}", words.join(", "));
-            self.emit("ld.global.v4.b32", &registers, &[&format!("[{src}]")]);
-            writeln!(self.out, "    st.shared.v4.b32 [{dst}], {registers};").unwrap();
+            let words = std::array::from_fn(|_| self.temp(Ty::B32));
+            self.push(Statement::LoadVector {
+                result: words,
+                address: src,
+            });
+            self.push(Statement::StoreVector {
+                address: dst,
+                value: words,
+            });
         } else {
-            let value = self.calc("ld.global.b16", "b16", &[&format!("[{src}]")]);
-            writeln!(self.out, "    st.shared.b16 [{dst}], {value};").unwrap();
+            let value = self.load_value(Ty::B16, src, Ty::B16);
+            self.store(Ty::B16, dst, value);
         }
-        let left = self.calc("sub.u32", "u32", &[&total, &index]);
-        let step = self.calc("min.u32", "u32", &[&left, &threads]);
-        self.emit("add.u32", &index, &[&index, &step]);
-        writeln!(self.out, "    bra {head};\n{done}:").unwrap();
+        let left = self.calc(
+            ptx::arithmetic(Arithmetic::Sub, Ty::U32),
+            Ty::U32,
+            [total, index],
+        );
+        let step = self.calc(
+            ptx::arithmetic(Arithmetic::Min, Ty::U32),
+            Ty::U32,
+            [left, threads],
+        );
+        self.emit(
+            ptx::arithmetic(Arithmetic::Add, Ty::U32),
+            index.register(),
+            [index, step],
+        );
+        self.branch(head, None, false);
+        self.mark(done);
     }
 }

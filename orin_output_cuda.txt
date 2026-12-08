@@ -8,10 +8,10 @@ MATRIX  A[1024,1024] x B[1024,1024]  f32 accumulation / output
 
     Kernel     Execution       Median (ms)      Min (ms)     vs CPU    Max error  Check
     ----------------------------------------------------------------------------------------
-    CPU        CPU 1 thread      3566.9114     3565.1929   baseline      7.59e-5  PASS
-    naive      GPU scalar         110.7876      110.5396     32.20x      7.59e-5  PASS
-    shared     GPU scalar          25.3377       25.0643    140.77x      7.59e-5  PASS
-    portable   GPU scalar          23.6827       23.4729    150.61x      7.59e-5  PASS
+    CPU        CPU 1 thread      3120.7563     3110.3889   baseline      7.59e-5  PASS
+    naive      GPU scalar         110.7556      110.5968     28.18x      7.59e-5  PASS
+    shared     GPU scalar          25.2261       25.1900    123.71x      7.59e-5  PASS
+    portable   GPU scalar          23.5210       23.5062    132.68x      7.59e-5  PASS
     vs CPU = CPU median / GPU median; >1x is faster, <1x is slower (transfers excluded).
 
   FP16  4096.00 KiB input payload (backing alignment excluded)
@@ -22,10 +22,10 @@ MATRIX  A[1024,1024] x B[1024,1024]  f32 accumulation / output
 
     Kernel     Execution       Median (ms)      Min (ms)     vs CPU    Max error  Check
     ----------------------------------------------------------------------------------------
-    CPU        CPU 1 thread      3546.6248     3543.2450   baseline      8.13e-5  PASS
-    naive      GPU scalar          44.1650       43.8530     80.30x      8.13e-5  PASS
-    shared     GPU scalar          23.7878       23.7298    149.09x      8.13e-5  PASS
-    portable   GPU scalar          23.8765       23.8062    148.54x      8.13e-5  PASS
+    CPU        CPU 1 thread      3486.0696     3483.3206   baseline      8.13e-5  PASS
+    naive      GPU scalar          44.8140       44.2803     77.79x      8.13e-5  PASS
+    shared     GPU scalar          24.2543       24.1797    143.73x      8.13e-5  PASS
+    portable   GPU scalar          24.2065       24.1540    144.01x      8.13e-5  PASS
     vs CPU = CPU median / GPU median; >1x is faster, <1x is slower (transfers excluded).
 
   BF16  4096.00 KiB input payload (backing alignment excluded)
@@ -40,8 +40,8 @@ MATRIX  A[1024,1024] x B[1024,1024]  f32 accumulation / output
 
     Kernel     Execution       Median (ms)      Min (ms)     vs CPU    Max error  Check
     ----------------------------------------------------------------------------------------
-    CPU        CPU 1 thread      3546.4344     3542.7675   baseline      3.79e-5  PASS
-    naive      GPU emulated        46.5409       46.2400     76.20x      3.79e-5  PASS
-    shared     GPU emulated        25.9524       25.9359    136.65x      3.79e-5  PASS
-    portable   GPU emulated        26.0504       26.0105    136.14x      3.79e-5  PASS
+    CPU        CPU 1 thread      3466.1923     3458.3262   baseline      3.79e-5  PASS
+    naive      GPU emulated        44.1972       43.7342     78.43x      3.79e-5  PASS
+    shared     GPU emulated        25.9097       25.8787    133.78x      3.79e-5  PASS
+    portable   GPU emulated        25.8681       25.8432    134.00x      3.79e-5  PASS
     vs CPU = CPU median / GPU median; >1x is faster, <1x is slower (transfers excluded).

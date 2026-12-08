@@ -1,11 +1,12 @@
 #![doc = include_str!("../README.md")]
 mod emitter;
 mod matrix;
+mod ptx;
 use emitter::Emitter;
 pub use matrix::{CudaCode, CudaTarget, MatrixMode};
 
 use mimir_ir::flat::*;
-use std::{collections::BTreeMap, fmt::Write};
+use std::collections::BTreeMap;
 
 pub const ENTRY_NAME: &str = "mimir_kernel";
 
@@ -15,26 +16,24 @@ pub struct CompileError(pub String);
 
 type Result<T> = std::result::Result<T, CompileError>;
 
-fn signature(name: &str, routine: &Routine, returns: Option<ScalarType>, entry: bool) -> String {
-    let parameters = routine
-        .header
-        .parameters
-        .iter()
-        .map(|p| format!(".param .{} param{}", emitter::abi_type(p.ty), p.id.0))
-        .collect::<Vec<_>>()
-        .join(", ");
-    if entry {
-        format!(".visible .entry {name}({parameters})")
-    } else {
-        let ret = returns
-            .map(|t| {
-                format!(
-                    "(.param .{} return_value) ",
-                    emitter::abi_type(Type::Scalar(t))
-                )
-            })
-            .unwrap_or_default();
-        format!(".func {ret}{name}({parameters})")
+fn emit_function(
+    name: &str,
+    routine: &Routine,
+    returns: Option<ScalarType>,
+    entry: bool,
+    emitter: Emitter<'_>,
+) -> ptx::Function {
+    ptx::Function {
+        name: name.to_owned(),
+        parameters: routine
+            .header
+            .parameters
+            .iter()
+            .map(|p| (ptx::Parameter::Formal(p.id.0), emitter::abi_type(p.ty)))
+            .collect(),
+        result: returns.map(|ty| emitter::abi_type(Type::Scalar(ty))),
+        entry,
+        body: emitter.routine(routine),
     }
 }
 
@@ -102,14 +101,19 @@ pub fn compile_cuda(
                 let names = BTreeMap::new();
                 // The minimum native ISA is accepted by CUDA 11 drivers. The
                 // driver specializes this Ampere PTX for the actual target.
-                let mut ptx = String::from(".version 7.0\n.target sm_80\n.address_size 64\n\n");
-                writeln!(ptx, "{}", signature(ENTRY_NAME, routine, None, true)).unwrap();
                 let mut emitter = Emitter::new(&spec.kernel, &names);
                 emitter.matrix = Some(&plan);
-                ptx.push_str(&emitter.routine(routine));
+                let ptx = ptx::Module {
+                    target: ptx::Target::Ampere,
+                    functions: vec![emit_function(ENTRY_NAME, routine, None, true, emitter)],
+                };
+                let native_matrix = ptx.has_mma();
+                if !native_matrix {
+                    return Err(CompileError("native lowering did not emit CUDA MMA".into()));
+                }
                 return Ok(CudaCode {
-                    ptx,
-                    native_matrix: true,
+                    ptx: ptx.render()?,
+                    native_matrix,
                 });
             }
             Err(error) if required => return Err(error),
@@ -200,7 +204,7 @@ fn compile_scalar(module: &ValidatedModule, specialized: &SpecializedKernel) -> 
         .enumerate()
         .map(|(i, instance)| (instance.clone(), format!("mimir_function{i}")))
         .collect();
-    let mut out = String::from(".version 6.0\n.target sm_50\n.address_size 64\n\n");
+    let mut functions = Vec::with_capacity(names.len() + 1);
     for (instance, name) in &names {
         let f = module
             .module()
@@ -208,32 +212,24 @@ fn compile_scalar(module: &ValidatedModule, specialized: &SpecializedKernel) -> 
             .iter()
             .find(|f| f.id == instance.function)
             .unwrap();
-        writeln!(out, "{};", signature(name, &f.routine, f.returns, false)).unwrap();
-    }
-    for (instance, name) in &names {
-        let f = module
-            .module()
-            .functions
-            .iter()
-            .find(|f| f.id == instance.function)
-            .unwrap();
-        writeln!(out, "{}", signature(name, &f.routine, f.returns, false)).unwrap();
-        out.push_str(&Emitter::new(&specialized.functions[instance], &names).routine(&f.routine));
+        let emitter = Emitter::new(&specialized.functions[instance], &names);
+        functions.push(emit_function(name, &f.routine, f.returns, false, emitter));
     }
     let kernel = &module.module().kernels[specialized.kernel_index];
-    writeln!(
-        out,
-        "{}",
-        signature(ENTRY_NAME, &kernel.routine, None, true)
-    )
-    .unwrap();
-    out.push_str(&Emitter::new(&specialized.kernel, &names).routine(&kernel.routine));
-    Ok(out)
+    functions.push(emit_function(
+        ENTRY_NAME,
+        &kernel.routine,
+        None,
+        true,
+        Emitter::new(&specialized.kernel, &names),
+    ));
+    ptx::Module {
+        target: ptx::Target::Baseline,
+        functions,
+    }
+    .render()
 }
 
 fn same_specialization(a: &SpecializedRoutine, b: &SpecializedRoutine) -> bool {
     a.constants == b.constants && a.allocations == b.allocations && a.calls == b.calls
 }
-
-#[cfg(test)]
-mod tests;

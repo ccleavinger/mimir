@@ -3,13 +3,20 @@
 //! validates syntax and instruction constraints in the integration tests.
 use super::*;
 
+const fn input(id: u32) -> Value {
+    Value::Register(Register {
+        id: RegisterId::Parameter(id),
+        ty: Ty::F32,
+    })
+}
+
 struct Program {
     instructions: Vec<String>,
     result: String,
 }
 
 impl Program {
-    fn new(build: impl FnOnce(&mut Emitter<'_>) -> String) -> Self {
+    fn new(build: impl FnOnce(&mut Emitter<'_>) -> Value) -> Self {
         let spec = SpecializedRoutine {
             constants: BTreeMap::new(),
             allocations: vec![],
@@ -17,16 +24,25 @@ impl Program {
         };
         let functions = BTreeMap::new();
         let mut e = Emitter::new(&spec, &functions);
-        let result = build(&mut e);
+        let result = build(&mut e).to_string();
+        let mut out = String::new();
+        e.body
+            .render_contents(&mut out, ptx::Target::Baseline)
+            .unwrap();
         Self {
-            instructions: e.out.lines().map(|s| s.trim().to_string()).collect(),
+            instructions: out
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.starts_with(".reg "))
+                .map(str::to_owned)
+                .collect(),
             result,
         }
     }
 
     fn run(&self, x: f32, y: f32) -> f32 {
         let mut registers: BTreeMap<String, u32> =
-            [("%x".into(), x.to_bits()), ("%y".into(), y.to_bits())].into();
+            [("%p0".into(), x.to_bits()), ("%p1".into(), y.to_bits())].into();
         let labels: BTreeMap<_, _> = self
             .instructions
             .iter()
@@ -159,7 +175,7 @@ fn unary_math_matches_host_across_domains_and_extremes() {
         (Ceil, f32::ceil),
     ];
     for (op, reference) in operations {
-        let program = Program::new(|e| e.unary_math(op, "%x"));
+        let program = Program::new(|e| e.unary_math(op, input(0)));
         for x in [
             f32::NEG_INFINITY,
             -1e30,
@@ -208,7 +224,7 @@ fn unary_math_matches_host_across_domains_and_extremes() {
 
 #[test]
 fn atan2_signed_zeros_infinities_and_quadrants() {
-    let p = Program::new(|e| e.atan2("%x", "%y"));
+    let p = Program::new(|e| e.atan2(input(0), input(1)));
     let values = [
         f32::NEG_INFINITY,
         -1e30,
@@ -233,7 +249,7 @@ fn atan2_signed_zeros_infinities_and_quadrants() {
 
 #[test]
 fn pow_special_values_and_negative_integral_exponents() {
-    let p = Program::new(|e| e.pow("%x", "%y"));
+    let p = Program::new(|e| e.pow(input(0), input(1)));
     let values = [
         f32::NEG_INFINITY,
         -10.0,
@@ -260,7 +276,7 @@ fn pow_special_values_and_negative_integral_exponents() {
 
 #[test]
 fn floating_remainder_handles_large_quotients_and_subnormals() {
-    let p = Program::new(|e| e.remainder("%x", "%y"));
+    let p = Program::new(|e| e.remainder(input(0), input(1)));
     let values = [
         f32::NEG_INFINITY,
         -f32::MAX,
@@ -301,8 +317,10 @@ fn edge_assignment_stages_all_sources_before_a_cycle() {
             (ValueId(1), Type::Scalar(ScalarType::U32)),
         ]
         .into();
-        e.emit("mov.u32", "%v0", &["7"]);
-        e.emit("mov.u32", "%v1", &["11"]);
+        let a = e.value_register(ValueId(0));
+        e.emit(ptx::mov(Ty::U32), a, [uint(7)]);
+        let b = e.value_register(ValueId(1));
+        e.emit(ptx::mov(Ty::U32), b, [uint(11)]);
         let body = Body {
             entry: BlockId(0),
             blocks: vec![Block {
@@ -320,19 +338,19 @@ fn edge_assignment_stages_all_sources_before_a_cycle() {
             },
             &body,
         );
-        e.out.push_str("block0:\n");
+        e.mark(Label::Block(0));
         // Encode both destinations into one result using a bitwise OR.
-        e.calc("or.b32", "b32", &["%v0", "%v1"])
+        e.calc(ptx::OR_B32, Ty::B32, [a.into(), b.into()])
     });
     assert_eq!(program.run(0.0, 0.0).to_bits(), 7 | 11);
 }
 
 #[test]
 fn sampled_math_and_remainder_regressions() {
-    let atan = Program::new(|e| e.unary_math(UnaryIntrinsic::Atan, "%x"));
-    let asin = Program::new(|e| e.unary_math(UnaryIntrinsic::Asin, "%x"));
-    let atanh = Program::new(|e| e.unary_math(UnaryIntrinsic::Atanh, "%x"));
-    let remainder = Program::new(|e| e.remainder("%x", "%y"));
+    let atan = Program::new(|e| e.unary_math(UnaryIntrinsic::Atan, input(0)));
+    let asin = Program::new(|e| e.unary_math(UnaryIntrinsic::Asin, input(0)));
+    let atanh = Program::new(|e| e.unary_math(UnaryIntrinsic::Atanh, input(0)));
+    let remainder = Program::new(|e| e.remainder(input(0), input(1)));
     let mut seed = 0x12345678u32;
     for _ in 0..512 {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);

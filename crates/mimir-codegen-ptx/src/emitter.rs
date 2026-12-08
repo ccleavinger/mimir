@@ -1,5 +1,9 @@
+use crate::ptx::{
+    self, Address, Arithmetic, Comparison, Label, Op, Parameter, Register, RegisterId, Rounding,
+    Space, Special, Statement, Ty, Value, float, uint,
+};
 use mimir_ir::flat::*;
-use std::{collections::BTreeMap, fmt::Write};
+use std::collections::BTreeMap;
 
 #[path = "instruction.rs"]
 mod instruction;
@@ -9,9 +13,8 @@ mod math;
 mod matrix_emitter;
 
 pub(super) struct Emitter<'a> {
-    declarations: String,
-    pub(super) out: String,
-    pub(super) types: BTreeMap<ValueId, Type>,
+    body: ptx::Body,
+    types: BTreeMap<ValueId, Type>,
     parameters: BTreeMap<ParameterId, Type>,
     storage: BTreeMap<StorageId, Type>,
     spec: &'a SpecializedRoutine,
@@ -20,43 +23,38 @@ pub(super) struct Emitter<'a> {
     pub(super) matrix: Option<&'a crate::matrix::Plan>,
 }
 
-fn suffix(t: ScalarType) -> &'static str {
-    match t {
-        ScalarType::Bool => "pred",
-        ScalarType::I32 => "s32",
-        ScalarType::U32 => "u32",
-        ScalarType::F32 | ScalarType::F16 | ScalarType::BF16 => "f32",
+fn suffix(ty: ScalarType) -> Ty {
+    match ty {
+        ScalarType::Bool => Ty::Pred,
+        ScalarType::I32 => Ty::S32,
+        ScalarType::U32 => Ty::U32,
+        ScalarType::F32 | ScalarType::F16 | ScalarType::BF16 => Ty::F32,
     }
 }
 
-fn register_type(t: Type) -> &'static str {
-    match t {
-        Type::Scalar(t) => suffix(t),
-        Type::Capability(_) => unreachable!("unpruned capability witness"),
-        Type::RegTile { .. } | Type::MemTile { .. } => {
-            unreachable!("memory views are erased before PTX emission")
+fn register_type(ty: Type) -> Ty {
+    match ty {
+        Type::Scalar(ty) => suffix(ty),
+        Type::Buffer { .. } => Ty::U64,
+        Type::Capability(_) | Type::RegTile { .. } | Type::MemTile { .. } => {
+            unreachable!("value must be lowered before scalar emission")
         }
-        Type::Buffer { .. } => "u64",
     }
 }
 
-pub(super) fn abi_type(t: Type) -> &'static str {
-    match t {
-        Type::Scalar(ScalarType::Bool | ScalarType::F16 | ScalarType::BF16) => "u32",
-        _ => register_type(t),
+pub(super) fn abi_type(ty: Type) -> Ty {
+    match ty {
+        Type::Scalar(ScalarType::Bool | ScalarType::F16 | ScalarType::BF16) => Ty::U32,
+        _ => register_type(ty),
     }
 }
 
-fn space_name(space: AddressSpace) -> &'static str {
+fn ptx_space(space: AddressSpace) -> Space {
     match space {
-        AddressSpace::Global => "global",
-        AddressSpace::Local => "local",
-        AddressSpace::Workgroup => "shared",
+        AddressSpace::Global => Space::Global,
+        AddressSpace::Local => Space::Local,
+        AddressSpace::Workgroup => Space::Shared,
     }
-}
-
-fn float(v: f32) -> String {
-    format!("0f{:08X}", v.to_bits())
 }
 
 impl<'a> Emitter<'a> {
@@ -65,8 +63,7 @@ impl<'a> Emitter<'a> {
         functions: &'a BTreeMap<FunctionInstance, String>,
     ) -> Self {
         Self {
-            declarations: String::new(),
-            out: String::new(),
+            body: ptx::Body::default(),
             types: BTreeMap::new(),
             parameters: BTreeMap::new(),
             storage: BTreeMap::new(),
@@ -77,68 +74,140 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn temp(&mut self, ty: &str) -> String {
-        let name = format!("%t{}", self.temporary);
+    fn declare(&mut self, register: Register) {
+        self.body
+            .declarations
+            .push(ptx::Declaration::Register(register));
+    }
+
+    fn temp(&mut self, ty: Ty) -> Register {
+        let register = Register {
+            id: RegisterId::Temporary(self.temporary),
+            ty,
+        };
         self.temporary += 1;
-        writeln!(self.declarations, "    .reg .{ty} {name};").unwrap();
-        name
+        self.declare(register);
+        register
     }
 
-    fn label(&mut self) -> String {
-        let name = format!("L{}", self.temporary);
+    fn label(&mut self) -> Label {
+        let label = Label::Temporary(self.temporary);
         self.temporary += 1;
-        name
+        label
     }
 
-    pub(super) fn emit(&mut self, op: &str, dest: &str, args: &[&str]) {
-        writeln!(self.out, "    {op} {dest}, {};", args.join(", ")).unwrap();
+    fn mark(&mut self, label: Label) {
+        self.push(Statement::Label(label));
     }
 
-    pub(super) fn calc(&mut self, op: &str, ty: &str, args: &[&str]) -> String {
+    fn branch(&mut self, target: Label, predicate: Option<Value>, uniform: bool) {
+        self.push(Statement::Branch {
+            predicate: predicate.map(Value::register),
+            target,
+            uniform,
+        });
+    }
+
+    fn push(&mut self, statement: Statement) {
+        self.body.statements.push(statement);
+    }
+
+    fn emit<const N: usize>(&mut self, op: Op<N>, dest: Register, args: [Value; N]) {
+        self.push(op.instruction(dest, args));
+    }
+
+    fn calc<const N: usize>(&mut self, op: Op<N>, ty: Ty, args: [Value; N]) -> Value {
         let result = self.temp(ty);
-        self.emit(op, &result, args);
-        result
+        self.emit(op, result, args);
+        result.into()
     }
 
-    fn operand(&mut self, o: Operand) -> (String, Type) {
-        match o {
-            Operand::Value(v) => (format!("%v{}", v.0), self.types[&v]),
-            Operand::Parameter(p) => (format!("%p{}", p.0), self.parameters[&p]),
-            Operand::Storage(s) => (format!("%s{}", s.0), self.storage[&s]),
-            Operand::Constant(c) => (
-                self.spec.constants[&c].to_string(),
+    fn read_special(&mut self, source: Special) -> Value {
+        let result = self.temp(Ty::U32);
+        self.push(Statement::ReadSpecial(result, source));
+        result.into()
+    }
+
+    fn load(&mut self, ty: Ty, address: Address, result: Register) {
+        self.push(Statement::Load {
+            ty,
+            address,
+            result,
+        });
+    }
+
+    fn load_value(&mut self, ty: Ty, address: Address, register_type: Ty) -> Value {
+        let result = self.temp(register_type);
+        self.load(ty, address, result);
+        result.into()
+    }
+
+    fn store(&mut self, ty: Ty, address: Address, value: Value) {
+        self.push(Statement::Store { ty, address, value });
+    }
+
+    fn value_register(&self, id: ValueId) -> Register {
+        Register {
+            id: RegisterId::Value(id.0),
+            ty: register_type(self.types[&id]),
+        }
+    }
+
+    fn operand(&mut self, operand: Operand) -> (Value, Type) {
+        match operand {
+            Operand::Value(id) => (self.value_register(id).into(), self.types[&id]),
+            Operand::Parameter(id) => {
+                let ty = self.parameters[&id];
+                (
+                    Register {
+                        id: RegisterId::Parameter(id.0),
+                        ty: register_type(ty),
+                    }
+                    .into(),
+                    ty,
+                )
+            }
+            Operand::Storage(id) => (
+                Register {
+                    id: RegisterId::Storage(id.0),
+                    ty: Ty::U64,
+                }
+                .into(),
+                self.storage[&id],
+            ),
+            Operand::Constant(id) => (
+                uint(self.spec.constants[&id]),
                 Type::Scalar(ScalarType::U32),
             ),
-            Operand::Literal(l) => {
-                let value = match l {
-                    Literal::Bool(b) => {
-                        let p = self.temp("pred");
-                        self.emit("setp.ne.u32", &p, &[if b { "1" } else { "0" }, "0"]);
-                        p
-                    }
-                    Literal::I32(v) => v.to_string(),
-                    Literal::U32(v) => v.to_string(),
-                    Literal::F32(bits) => format!("0f{bits:08X}"),
+            Operand::Literal(literal) => {
+                let value = match literal {
+                    Literal::Bool(v) => self.calc(
+                        ptx::compare(Comparison::Ne, Ty::U32),
+                        Ty::Pred,
+                        [uint(u32::from(v)), uint(0)],
+                    ),
+                    Literal::I32(v) => Value::Signed(v),
+                    Literal::U32(v) => uint(v),
+                    Literal::F32(bits) => Value::Float(bits),
                     Literal::F16(bits) => float(mimir_ir::float::f16_to_f32(bits)),
                     Literal::BF16(bits) => float(mimir_ir::float::bf16_to_f32(bits)),
                 };
-                (value, Type::Scalar(l.ty()))
+                (value, Type::Scalar(literal.ty()))
             }
         }
     }
 
-    fn copy(&mut self, dest: &str, source: Operand) {
-        let (src, ty) = self.operand(source);
-        self.emit(&format!("mov.{}", register_type(ty)), dest, &[&src]);
+    fn copy(&mut self, dest: Register, source: Operand) {
+        let (source, ty) = self.operand(source);
+        self.emit(ptx::mov(register_type(ty)), dest, [source]);
     }
 
-    pub(super) fn edge(&mut self, edge: &Edge, body: &Body) {
+    fn edge(&mut self, edge: &Edge, body: &Body) {
         let target = body.blocks.iter().find(|b| b.id == edge.target).unwrap();
-        // Snapshot every source before overwriting any destination (parallel assignment).
         let mut staged = Vec::new();
-
-        for (dest, source) in target.arguments.iter().zip(&edge.arguments) {
-            if let Type::RegTile { role, .. } = self.types[dest] {
+        // Snapshot the sources of the parallel assignment before writing any destinations.
+        for (&dest, &source) in target.arguments.iter().zip(&edge.arguments) {
+            if let Type::RegTile { role, .. } = self.types[&dest] {
                 let Operand::Value(source) = source else {
                     unreachable!("validated tile")
                 };
@@ -146,196 +215,211 @@ impl<'a> Emitter<'a> {
                 for slot in 0..slots {
                     let temp = self.temp(ty);
                     self.emit(
-                        &format!("mov.{ty}"),
-                        &temp,
-                        &[&Self::fragment_register(*source, slot)],
+                        ptx::mov(ty),
+                        temp,
+                        [Self::fragment_register(source, role, slot).into()],
                     );
-                    staged.push((Self::fragment_register(*dest, slot), temp, ty));
+                    staged.push((Self::fragment_register(dest, role, slot), temp));
                 }
-                continue;
+            } else {
+                let dest = self.value_register(dest);
+                let temp = self.temp(dest.ty);
+                self.copy(temp, source);
+                staged.push((dest, temp));
             }
-            let ty = register_type(self.types[dest]);
-            let temp = self.temp(ty);
-            self.copy(&temp, *source);
-            staged.push((format!("%v{}", dest.0), temp, ty));
         }
-        for (dest, temp, ty) in staged {
-            self.emit(&format!("mov.{ty}"), &dest, &[&temp]);
+        for (dest, temp) in staged {
+            self.emit(ptx::mov(dest.ty), dest, [temp.into()]);
         }
-
-        writeln!(self.out, "    bra block{};", edge.target.0).unwrap();
+        self.branch(Label::Block(edge.target.0), None, false);
     }
 
-    fn address(&mut self, buffer: Operand, index: Operand) -> (String, ScalarType, AddressSpace) {
+    fn address_of_element(
+        &mut self,
+        base: Value,
+        index: Value,
+        element: ScalarType,
+        space: Space,
+    ) -> Address {
+        let offset = self.calc(
+            ptx::MUL_WIDE_U32,
+            Ty::U64,
+            [index, uint(element.storage_bytes() as u32)],
+        );
+        let generic = self.calc(
+            ptx::arithmetic(Arithmetic::Add, Ty::U64),
+            Ty::U64,
+            [base, offset],
+        );
+        let address = self.temp(Ty::U64);
+        self.push(Statement::ConvertAddress {
+            result: address,
+            address: generic,
+            space,
+            to_space: true,
+        });
+        Address::Memory {
+            space,
+            base: address,
+            offset: 0,
+        }
+    }
+
+    fn address(&mut self, buffer: Operand, index: Operand) -> (Address, ScalarType) {
         let (base, ty) = self.operand(buffer);
         let Type::Buffer { element, space, .. } = ty else {
             unreachable!("validated buffer")
         };
         let (index, _) = self.operand(index);
-        let offset = self.calc(
-            "mul.wide.u32",
-            "u64",
-            &[&index, &element.storage_bytes().to_string()],
-        );
-        let address = self.calc("add.u64", "u64", &[&base, &offset]);
-        let address = self.calc(
-            &format!("cvta.to.{}.u64", space_name(space)),
-            "u64",
-            &[&address],
-        );
-
-        (address, element, space)
+        (
+            self.address_of_element(base, index, element, ptx_space(space)),
+            element,
+        )
     }
 
-    fn encode_low(&mut self, value: &str, ty: ScalarType) -> String {
+    fn encode_low(&mut self, value: Value, ty: ScalarType) -> Value {
+        use ptx::*;
         if ty == ScalarType::F16 {
-            return self.calc("cvt.rn.f16.f32", "b16", &[value]);
-        }
-
-        let bits = self.calc("mov.b32", "b32", &[value]);
-        let top = self.calc("shr.u32", "u32", &[&bits, "16"]);
-        let odd = self.calc("and.b32", "b32", &[&top, "1"]);
-        let bias = self.calc("add.u32", "u32", &[&odd, "32767"]);
-        let rounded = self.calc("add.u32", "u32", &[&bits, &bias]);
-        let rounded = self.calc("shr.u32", "u32", &[&rounded, "16"]);
-        let magnitude = self.calc("and.b32", "b32", &[&bits, "2147483647"]);
-        let nan = self.calc("setp.gt.u32", "pred", &[&magnitude, "2139095040"]);
-        let quiet = self.calc("or.b32", "b32", &[&top, "64"]);
-        let result = self.calc("selp.u32", "u32", &[&quiet, &rounded, &nan]);
-
-        self.calc("cvt.u16.u32", "b16", &[&result])
-    }
-
-    fn decode_low(&mut self, value: &str, ty: ScalarType) -> String {
-        if ty == ScalarType::F16 {
-            return self.calc("cvt.f32.f16", "f32", &[value]);
-        }
-        let raw = self.calc("cvt.u32.u16", "u32", &[value]);
-        let bits = self.calc("shl.b32", "b32", &[&raw, "16"]);
-
-        self.calc("mov.b32", "f32", &[&bits])
-    }
-
-    fn load_parameter(&mut self, dest: &str, parameter: &str, ty: Type) {
-        if matches!(ty, Type::Scalar(t) if t.is_low_precision()) {
-            let Type::Scalar(t) = ty else { unreachable!() };
-            let raw = self.calc("ld.param.u16", "b16", &[&format!("[{parameter}]")]);
-            let decoded = self.decode_low(&raw, t);
-            self.emit("mov.f32", dest, &[&decoded]);
-        } else if ty == Type::Scalar(ScalarType::Bool) {
-            let raw = self.calc("ld.param.u32", "u32", &[&format!("[{parameter}]")]);
-            self.emit("setp.ne.u32", dest, &[&raw, "0"]);
-        } else {
-            self.emit(
-                &format!("ld.param.{}", abi_type(ty)),
-                dest,
-                &[&format!("[{parameter}]")],
+            return self.calc(
+                convert(Rounding::Nearest, Ty::F16, Ty::F32),
+                Ty::B16,
+                [value],
             );
         }
+        let bits = self.calc(mov(Ty::B32), Ty::B32, [value]);
+        let top = self.calc(SHR_U32, Ty::U32, [bits, uint(16)]);
+        let odd = self.calc(AND_B32, Ty::B32, [top, uint(1)]);
+        let bias = self.calc(
+            arithmetic(Arithmetic::Add, Ty::U32),
+            Ty::U32,
+            [odd, uint(32767)],
+        );
+        let rounded = self.calc(arithmetic(Arithmetic::Add, Ty::U32), Ty::U32, [bits, bias]);
+        let rounded = self.calc(SHR_U32, Ty::U32, [rounded, uint(16)]);
+        let magnitude = self.calc(AND_B32, Ty::B32, [bits, uint(2147483647)]);
+        let nan = self.calc(
+            compare(Comparison::Gt, Ty::U32),
+            Ty::Pred,
+            [magnitude, uint(2139095040)],
+        );
+        let quiet = self.calc(OR_B32, Ty::B32, [top, uint(64)]);
+        let result = self.calc(select(Ty::U32), Ty::U32, [quiet, rounded, nan]);
+        self.calc(convert(Rounding::None, Ty::U16, Ty::U32), Ty::B16, [result])
     }
 
-    fn store_parameter(&mut self, parameter: &str, value: Operand) {
-        let (mut src, ty) = self.operand(value);
+    fn decode_low(&mut self, value: Value, ty: ScalarType) -> Value {
+        use ptx::*;
+        if ty == ScalarType::F16 {
+            return self.calc(convert(Rounding::None, Ty::F32, Ty::F16), Ty::F32, [value]);
+        }
+        let raw = self.calc(convert(Rounding::None, Ty::U32, Ty::U16), Ty::U32, [value]);
+        let bits = self.calc(SHL_B32, Ty::B32, [raw, uint(16)]);
+        self.calc(mov(Ty::B32), Ty::F32, [bits])
+    }
+
+    fn load_parameter(&mut self, dest: Register, parameter: Parameter, ty: Type) {
+        let address = Address::Parameter(parameter);
+        match ty {
+            Type::Scalar(t) if t.is_low_precision() => {
+                let raw = self.load_value(Ty::U16, address, Ty::B16);
+                let decoded = self.decode_low(raw, t);
+                self.emit(ptx::mov(Ty::F32), dest, [decoded]);
+            }
+            Type::Scalar(ScalarType::Bool) => {
+                let raw = self.load_value(Ty::U32, address, Ty::U32);
+                self.emit(ptx::compare(Comparison::Ne, Ty::U32), dest, [raw, uint(0)]);
+            }
+            _ => self.load(abi_type(ty), address, dest),
+        }
+    }
+
+    fn store_parameter(&mut self, parameter: Parameter, value: Operand) -> Ty {
+        let (mut source, ty) = self.operand(value);
         if let Type::Scalar(t) = ty {
             if t.is_low_precision() {
-                let encoded = self.encode_low(&src, t);
-                src = self.calc("cvt.u32.u16", "u32", &[&encoded]);
+                let encoded = self.encode_low(source, t);
+                source = self.calc(
+                    ptx::convert(Rounding::None, Ty::U32, Ty::U16),
+                    Ty::U32,
+                    [encoded],
+                );
+            } else if t == ScalarType::Bool {
+                source = self.calc(ptx::select(Ty::U32), Ty::U32, [uint(1), uint(0), source]);
             }
         }
-        if ty == Type::Scalar(ScalarType::Bool) {
-            src = self.calc("selp.u32", "u32", &["1", "0", &src]);
-        }
-        writeln!(
-            self.out,
-            "    st.param.{} [{parameter}], {src};",
-            abi_type(ty)
-        )
-        .unwrap();
+        let ty = abi_type(ty);
+        self.store(ty, Address::Parameter(parameter), source);
+        ty
     }
 
-    fn binary(&mut self, dest: &str, op: BinaryOp, a: Operand, b: Operand) {
+    fn binary(&mut self, dest: Register, op: BinaryOp, a: Operand, b: Operand) {
         let (a, ty) = self.operand(a);
         let (b, _) = self.operand(b);
-        let Type::Scalar(ty) = ty else { unreachable!() };
-
+        let Type::Scalar(ty) = ty else {
+            unreachable!("validated scalar")
+        };
         if ty == ScalarType::Bool {
-            let code = match op {
-                BinaryOp::And => "and.pred",
-                BinaryOp::Or => "or.pred",
-                BinaryOp::Eq | BinaryOp::Ne => "xor.pred",
+            let opcode = match op {
+                BinaryOp::And => ptx::AND_PRED,
+                BinaryOp::Or => ptx::OR_PRED,
+                BinaryOp::Eq | BinaryOp::Ne => ptx::XOR_PRED,
                 _ => unreachable!(),
             };
-            self.emit(code, dest, &[&a, &b]);
+            self.emit(opcode, dest, [a, b]);
             if op == BinaryOp::Eq {
-                self.emit("not.pred", dest, &[dest]);
+                self.emit(ptx::NOT_PRED, dest, [dest.into()]);
             }
             return;
         }
 
         if op == BinaryOp::Rem && ty.is_float() {
-            let r = self.remainder(&a, &b);
-            self.emit("mov.f32", dest, &[&r]);
+            let remainder = self.remainder(a, b);
+            self.emit(ptx::mov(Ty::F32), dest, [remainder]);
             return;
         }
 
-        let code = match op {
-            BinaryOp::Eq => "setp.eq",
-            BinaryOp::Ne if ty.is_float() => "setp.neu",
-            BinaryOp::Ne => "setp.ne",
-            BinaryOp::Lt => "setp.lt",
-            BinaryOp::Le => "setp.le",
-            BinaryOp::Gt => "setp.gt",
-            BinaryOp::Ge => "setp.ge",
-            BinaryOp::Add if ty.is_float() => "add.rn",
-            BinaryOp::Add => "add",
-            BinaryOp::Sub if ty.is_float() => "sub.rn",
-            BinaryOp::Sub => "sub",
-            BinaryOp::Mul if ty.is_float() => "mul.rn",
-            BinaryOp::Mul => "mul.lo",
-            BinaryOp::Div if ty.is_float() => "div.rn",
-            BinaryOp::Div => "div",
-            BinaryOp::Rem => "rem",
+        let opcode = match op {
+            BinaryOp::Eq => ptx::compare(Comparison::Eq, suffix(ty)),
+            BinaryOp::Ne if ty.is_float() => ptx::compare(Comparison::Neu, suffix(ty)),
+            BinaryOp::Ne => ptx::compare(Comparison::Ne, suffix(ty)),
+            BinaryOp::Lt => ptx::compare(Comparison::Lt, suffix(ty)),
+            BinaryOp::Le => ptx::compare(Comparison::Le, suffix(ty)),
+            BinaryOp::Gt => ptx::compare(Comparison::Gt, suffix(ty)),
+            BinaryOp::Ge => ptx::compare(Comparison::Ge, suffix(ty)),
+            BinaryOp::Add => ptx::arithmetic(Arithmetic::Add, suffix(ty)),
+            BinaryOp::Sub => ptx::arithmetic(Arithmetic::Sub, suffix(ty)),
+            BinaryOp::Mul => ptx::arithmetic(Arithmetic::Mul, suffix(ty)),
+            BinaryOp::Div => ptx::arithmetic(Arithmetic::Div, suffix(ty)),
+            BinaryOp::Rem => ptx::arithmetic(Arithmetic::Rem, suffix(ty)),
             BinaryOp::And | BinaryOp::Or => unreachable!(),
         };
-
-        self.emit(&format!("{code}.{}", suffix(ty)), dest, &[&a, &b]);
+        self.emit(opcode, dest, [a, b]);
     }
 
-    pub(super) fn routine(mut self, routine: &Routine) -> String {
-        for p in &routine.header.parameters {
-            self.parameters.insert(p.id, p.ty);
-            writeln!(
-                self.declarations,
-                "    .reg .{} %p{};",
-                register_type(p.ty),
-                p.id.0
-            )
-            .unwrap();
-            self.load_parameter(&format!("%p{}", p.id.0), &format!("param{}", p.id.0), p.ty);
+    pub(super) fn routine(mut self, routine: &Routine) -> ptx::Body {
+        for parameter in &routine.header.parameters {
+            self.parameters.insert(parameter.id, parameter.ty);
+            let register = Register {
+                id: RegisterId::Parameter(parameter.id.0),
+                ty: register_type(parameter.ty),
+            };
+            self.declare(register);
+            self.load_parameter(register, Parameter::Formal(parameter.id.0), parameter.ty);
         }
         for variable in &routine.header.variables {
             match *variable {
                 Variable::Value { id, ty } => {
                     self.types.insert(id, ty);
-                    if matches!(ty, Type::MemTile { .. }) {
-                        continue;
-                    }
-                    if let Type::RegTile { role, .. } = ty {
-                        let (register, slots) = Self::fragment_type(role);
-                        for slot in 0..slots {
-                            let register_name = Self::fragment_register(id, slot);
-                            writeln!(self.declarations, "    .reg .{register} {register_name};")
-                                .unwrap();
+                    match ty {
+                        Type::MemTile { .. } => {}
+                        Type::RegTile { role, .. } => {
+                            let (_, slots) = Self::fragment_type(role);
+                            for slot in 0..slots {
+                                self.declare(Self::fragment_register(id, role, slot));
+                            }
                         }
-                        continue;
+                        _ => self.declare(self.value_register(id)),
                     }
-                    writeln!(
-                        self.declarations,
-                        "    .reg .{} %v{};",
-                        register_type(ty),
-                        id.0
-                    )
-                    .unwrap();
                 }
                 Variable::Storage {
                     id, element, space, ..
@@ -354,28 +438,36 @@ impl<'a> Emitter<'a> {
                     } else {
                         4
                     };
-                    writeln!(
-                        self.declarations,
-                        "    .{} .align {alignment} .b8 storage{}[{}];\n    .reg .u64 %s{};",
-                        space_name(space),
-                        id.0,
-                        allocation.bytes,
-                        id.0
-                    )
-                    .unwrap();
-                    let raw = self.calc("mov.u64", "u64", &[&format!("storage{}", id.0)]);
-                    self.emit(
-                        &format!("cvta.{}.u64", space_name(space)),
-                        &format!("%s{}", id.0),
-                        &[&raw],
-                    );
+                    let space = ptx_space(space);
+                    self.body.declarations.push(ptx::Declaration::Storage {
+                        space,
+                        alignment,
+                        id: id.0,
+                        bytes: allocation.bytes,
+                    });
+                    let generic = Register {
+                        id: RegisterId::Storage(id.0),
+                        ty: Ty::U64,
+                    };
+                    self.declare(generic);
+                    let address = self.temp(Ty::U64);
+                    self.push(Statement::StorageAddress {
+                        result: address,
+                        storage: id.0,
+                    });
+                    self.push(Statement::ConvertAddress {
+                        result: generic,
+                        address: address.into(),
+                        space,
+                        to_space: false,
+                    });
                 }
             }
         }
         let body = &routine.body;
-        writeln!(self.out, "    bra block{};", body.entry.0).unwrap();
+        self.branch(Label::Block(body.entry.0), None, false);
         for block in &body.blocks {
-            writeln!(self.out, "block{}:", block.id.0).unwrap();
+            self.mark(Label::Block(block.id.0));
             for (i, instruction) in block.instructions.iter().enumerate() {
                 if self.matrix.is_some() && self.matrix_instruction(instruction) {
                     continue;
@@ -393,20 +485,25 @@ impl<'a> Emitter<'a> {
                     else_edge,
                 } => {
                     let (condition, _) = self.operand(*condition);
-                    writeln!(self.out, "    @{condition} bra then{};", block.id.0).unwrap();
+                    let then_label = Label::Then(block.id.0);
+                    self.branch(then_label, Some(condition), false);
                     self.edge(else_edge, body);
-                    writeln!(self.out, "then{}:", block.id.0).unwrap();
+                    self.mark(then_label);
                     self.edge(then_edge, body);
                 }
                 Terminator::Return(value) => {
                     if let Some(value) = value {
-                        self.store_parameter("return_value", *value);
+                        self.store_parameter(Parameter::Return, *value);
                     }
-                    self.out.push_str("    ret;\n");
+                    self.push(Statement::Return);
                 }
-                Terminator::Unreachable => self.out.push_str("    trap;\n"),
+                Terminator::Unreachable => self.push(Statement::Trap),
             }
         }
-        format!("{{\n{}{} }}\n", self.declarations, self.out)
+        self.body
     }
 }
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;
