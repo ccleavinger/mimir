@@ -5,9 +5,18 @@ edition = "2021"
 license.workspace = true
 description.workspace = true
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+[features]
+default = ["vulkan", "cuda"]
+vulkan = ["mimir/vulkan"]
+cuda = ["mimir/cuda"]
 
 [dependencies]
-mimir-macros = { path = "../../crates/mimir-macros" }
-mimir-omni-runtime = { path = "../../crates/mimir-omni-runtime" }
-rand = "0.9.1"
+clap = { version = "4.6", features = ["derive"] }
+console = "0.16"
+rand = "0.10"
+
+mimir = { path = "../../crates/mimir", default-features = false }
+
+[dev-dependencies]
+mimir-codegen-spirv = { path = "../../crates/mimir-codegen-spirv" }
+mimir-codegen-ptx = { path = "../../crates/mimir-codegen-ptx" }

@@ -1,13 +1,15 @@
 [package]
-name = "mnist"
+name = "mnist-cnn"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+default = ["vulkan", "cuda"]
+vulkan = ["mimir/vulkan"]
+cuda = ["mimir/cuda"]
+
 [dependencies]
-mimir-macros = { path = "../../crates/mimir-macros" }
-mimir-omni-runtime = { path = "../../crates/mimir-omni-runtime" }
-anyhow = "1.0.98"
-rand = "0.9.1"
-mnist = "0.6.0"
-pretty_env_logger = "0.5.0"
-indicatif = "0.17.11"
+rand = "0.10"
+pretty_env_logger = "0.6.0"
+mimir = { path = "../../crates/mimir", default-features = false }
+serde_json = "1.0"
