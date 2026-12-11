@@ -11,7 +11,7 @@ mimir-ir.workspace = true
 mimir-macros.workspace = true
 
 [features]
-default = ["vulkan"]
+default = ["vulkan", "cuda"]
 vulkan = ["mimir-runtime/vulkan"]
 cuda = ["mimir-runtime/cuda"]
 
