@@ -1,7 +1,12 @@
 # Mimir
 
-Mimir is a Rust library for writing GPU kernels. Write a small Rust function,
-then launch it across many GPU threads.
+Mimir is named after the Norse god of wisdom, who happens to be a floating head in a well.
+
+GPU Kernel programming has historically been unecessarily difficult and tied to specific platforms, whilst offering
+immense computational power. Which if you think about it is just like trying to learn from a floating disembodied head. (kinda)
+
+Mimir aims to make GPU kernel programming easier and platform agnostic. No more talking to disembodied Norse gods
+and more problem solving.
 
 ## A first kernel
 
@@ -26,6 +31,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+The Rust function add is reinterpreted by Mimir to be launchable and compiled to
+whatever is best for the current Mimir device. This function is known as a Mimir
+Kernel.
 
 Each thread has an index in `global_id.x`. The launch describes the number of
 workgroups and the number of threads in each workgroup. The caller must ensure
