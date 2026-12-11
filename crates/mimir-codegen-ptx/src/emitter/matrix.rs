@@ -1,3 +1,5 @@
+//! Lowering native matrix plans to PTX fragment and memory instructions.
+
 use super::*;
 use crate::matrix::{CudaMatrixForm, View};
 use ptx::{MatrixInput16, WmmaInput, WmmaLoad};

@@ -131,6 +131,7 @@ impl Emitter<'_> {
         let angle = self.select(invert, inverse, angle);
         self.sign(angle, x)
     }
+
     pub(crate) fn atan2(&mut self, y: Value, x: Value) -> Value {
         let ax = self.abs(x);
         let ay = self.abs(y);
@@ -150,8 +151,10 @@ impl Emitter<'_> {
         let angle = self.select(negative_x, quadrant, angle);
         let angle = self.sign(angle, y);
         let nan = self.pred(Comparison::Nan, x, y);
+
         self.select(nan, float(f32::NAN), angle)
     }
+
     pub(crate) fn unary_math(&mut self, op: UnaryIntrinsic, x: Value) -> Value {
         use UnaryIntrinsic::*;
         match op {

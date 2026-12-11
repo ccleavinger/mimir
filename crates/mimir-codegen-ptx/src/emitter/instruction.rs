@@ -1,3 +1,5 @@
+//! Lowering flat IR operations that use scalar PTX registers.
+
 use super::*;
 
 impl Emitter<'_> {

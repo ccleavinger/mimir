@@ -1,6 +1,8 @@
 //! Scalar instruction forms from the NVIDIA PTX ISA, §9.7. The catalog encodes
 //! suffix spelling, operand count and operand types for the emitted subset.
-use super::*;
+use super::{Register, Statement, Ty, Value, checked, uint};
+use crate::Result;
+use std::fmt::Write;
 
 const MAX_INPUTS: usize = 4;
 

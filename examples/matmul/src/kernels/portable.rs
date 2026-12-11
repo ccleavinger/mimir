@@ -113,18 +113,24 @@ macro_rules! gemm16 {
             let mut b_stage = [0.0f32 as $element; BK * BN];
             #[shared]
             let mut c_stage = [0.0f32; BM * BN];
+
             let av = MemTile::from_slice(a, m, k, Layout::RowMajor);
             let bv = MemTile::from_slice(b, k, n, Layout::RowMajor);
             let cv = MemTile::from_slice_mut(c, m, n, Layout::RowMajor);
             let at = MemTile::from_slice_mut(a_stage, BM, BK, Layout::RowMajor);
             let bt = MemTile::from_slice_mut(b_stage, BK, BN, Layout::RowMajor);
             let ct = MemTile::from_slice_mut(c_stage, BM, BN, Layout::RowMajor);
+
             let row = block_idx.y * BM;
             let col = block_idx.x * BN;
+
             let rows = min(BM, m - row);
             let cols = min(BN, n - col);
+
             let mut $acc = RegTile::fill(BM, BN, 0.0);
+
             let panels = k / BK + min(k % BK, 1usize);
+
             for panel in 0usize..panels {
                 let inner = panel * BK;
                 let depth = min(BK, k - inner);
@@ -162,6 +168,7 @@ macro_rules! gemm16 {
                 $math
                 syncthreads();
             }
+
             if $direct {
                 let output = cv.slice(row, col, BM, BN);
                 $acc.store(output);
@@ -201,9 +208,11 @@ gemm16!(fp16_mma_sync, F16, false, acc, ar, br, {
 gemm16!(bf16, BF16, false, acc, ar, br, {
     acc = matmul_add(ar, br, acc);
 });
+
 gemm16!(bf16_direct, BF16, true, acc, ar, br, {
     acc = matmul_add(ar, br, acc);
 });
+
 gemm16!(bf16_mma_sync, BF16, false, acc, ar, br, {
     match matrix_engine.capability::<MmaSync>() {
         Capability::Capable(native) => {
@@ -214,6 +223,7 @@ gemm16!(bf16_mma_sync, BF16, false, acc, ar, br, {
         }
     }
 });
+
 gemm16!(fp16_wmma, F16, false, acc, ar, br, {
     match matrix_engine.capability::<Wmma>() {
         Capability::Capable(native) => {
