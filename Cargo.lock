@@ -596,13 +596,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mimir-linked-fixture"
-version = "0.0.0"
-dependencies = [
- "mimir",
-]
-
-[[package]]
 name = "mimir-macros"
 version = "0.1.0"
 dependencies = [
