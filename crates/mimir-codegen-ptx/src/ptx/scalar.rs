@@ -87,6 +87,7 @@ forms! {
     EX2_F32: "ex2.approx" F32 => F32 <- [F32];
     LG2_F32: "lg2.approx" F32 => F32 <- [F32];
     SQRT_F32: "sqrt.rn" F32 => F32 <- [F32];
+    RCP_F32: "rcp.rn" F32 => F32 <- [F32];
     NOT_PRED: "not" Pred => Pred <- [Pred];
     AND_PRED: "and" Pred => Pred <- [Pred, Pred];
     OR_PRED: "or" Pred => Pred <- [Pred, Pred];

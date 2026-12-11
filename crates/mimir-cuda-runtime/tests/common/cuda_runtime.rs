@@ -860,7 +860,7 @@ fn raw_kernel_arguments_cache_keys_and_launch_dimensions() {
             .context
             .raw as usize
     );
-    assert!(m.modules.values().all(|r| r.ptx.contains(".target sm_50")));
+    assert!(m.modules.values().all(|r| r.ptx.contains(".target sm_80")));
     assert_eq!(m.syncs, 3);
 }
 

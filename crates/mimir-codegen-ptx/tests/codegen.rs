@@ -1,4 +1,4 @@
-use mimir_codegen_ptx::compile;
+use mimir_codegen_ptx::{CudaTarget, MatrixMode, compile, compile_cuda};
 use mimir_ir::flat::*;
 use std::{
     path::PathBuf,
@@ -102,8 +102,12 @@ fn assemble(ptx: &str) {
     let source: PathBuf = std::env::temp_dir().join(format!("{prefix}.ptx"));
     let binary = source.with_extension("cubin");
     std::fs::write(&source, ptx).unwrap();
+    let target = ptx
+        .lines()
+        .find_map(|line| line.strip_prefix(".target "))
+        .unwrap();
     let result = Command::new(assembler)
-        .args(["--gpu-name", "sm_50", "--output-file"])
+        .args(["--gpu-name", target, "--output-file"])
         .arg(&binary)
         .arg(&source)
         .output()
@@ -266,7 +270,29 @@ fn every_scalar_operation_and_intrinsic_assembles() {
                 });
         }
     }
-    let ptx = generate(k.finish(), &[]);
+    let module = k.finish().validate().unwrap();
+    let spec = module.specialize_kernel(0, &[]).unwrap();
+    let ptx = compile(&module, &spec).unwrap();
+    assert!(!ptx.contains(".extern"));
+    assert!(ptx.starts_with(".version 6.0\n.target sm_50\n"));
+    assemble(&ptx);
+    for (capability, driver, header) in [
+        ([6, 1], 12000, ".version 6.0\n.target sm_50\n"),
+        ([7, 0], 12000, ".version 6.3\n.target sm_70\n"),
+        ([7, 5], 10000, ".version 6.3\n.target sm_70\n"),
+        ([7, 5], 11000, ".version 7.0\n.target sm_75\n"),
+        ([8, 0], 11000, ".version 7.0\n.target sm_80\n"),
+    ] {
+        let target = CudaTarget {
+            compute_capability: capability,
+            driver_version: driver,
+            workgroup: [32, 1, 1],
+        };
+        let code = compile_cuda(&module, &spec, target, MatrixMode::Scalar).unwrap();
+        assert!(!code.native_matrix);
+        assert!(code.ptx.starts_with(header));
+        assemble(&code.ptx);
+    }
     assert!(ptx.contains("setp.neu.f32"));
     assert!(ptx.contains("div.rn.f32"));
     assert!(ptx.contains("copysign.f32"));

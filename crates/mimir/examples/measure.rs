@@ -1,6 +1,7 @@
 use mimir::{Argument, Runtime, mimir_global};
 
 use std::time::Instant;
+
 #[mimir_global]
 fn increment(values: &mut [usize]) {
     let i: usize = global_id.x;

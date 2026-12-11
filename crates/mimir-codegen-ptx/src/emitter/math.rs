@@ -105,9 +105,17 @@ impl Emitter<'_> {
 
     fn atan(&mut self, x: Value) -> Value {
         let abs = self.abs(x);
-        let reciprocal = self.div(float(1.0), abs);
+        let reciprocal = self.f(ptx::RCP_F32, [abs]);
         let invert = self.pred(Comparison::Gt, abs, float(1.0));
         let reduced = self.select(invert, reciprocal, abs);
+        let angle = self.atan_unit(reduced);
+        let inverse = self.sub(float(std::f32::consts::FRAC_PI_2), angle);
+        let angle = self.select(invert, inverse, angle);
+        self.sign(angle, x)
+    }
+
+    // Evaluate atan on [0, 1]. atan2 has already reduced its ratio to this range.
+    fn atan_unit(&mut self, reduced: Value) -> Value {
         let numerator = self.sub(reduced, float(1.0));
         let denominator = self.add(reduced, float(1.0));
         let shifted = self.div(numerator, denominator);
@@ -126,10 +134,7 @@ impl Emitter<'_> {
         }
         let small = self.mul(z, p);
         let shifted = self.add(small, float(std::f32::consts::FRAC_PI_4));
-        let angle = self.select(shift, shifted, small);
-        let inverse = self.sub(float(std::f32::consts::FRAC_PI_2), angle);
-        let angle = self.select(invert, inverse, angle);
-        self.sign(angle, x)
+        self.select(shift, shifted, small)
     }
 
     pub(crate) fn atan2(&mut self, y: Value, x: Value) -> Value {
@@ -143,7 +148,7 @@ impl Emitter<'_> {
         let ratio = self.select(both_inf, float(1.0), ratio);
         let both_zero = self.pred(Comparison::Eq, hi, float(0.0));
         let ratio = self.select(both_zero, float(0.0), ratio);
-        let angle = self.atan(ratio);
+        let angle = self.atan_unit(ratio);
         let inverted = self.sub(float(std::f32::consts::FRAC_PI_2), angle);
         let angle = self.select(high, inverted, angle);
         let negative_x = self.negative(x);
@@ -184,7 +189,7 @@ impl Emitter<'_> {
             Sqrt => self.f(ptx::SQRT_F32, [x]),
             InverseSqrt => {
                 let root = self.f(ptx::SQRT_F32, [x]);
-                self.div(float(1.0), root)
+                self.f(ptx::RCP_F32, [root])
             }
             Floor => self.f(ptx::convert(Rounding::IntegerDown, Ty::F32, Ty::F32), [x]),
             Ceil => self.f(ptx::convert(Rounding::IntegerUp, Ty::F32, Ty::F32), [x]),
@@ -198,13 +203,11 @@ impl Emitter<'_> {
                     self.mul(sum, float(0.5))
                 } else {
                     let e = self.exp(abs);
-                    let inv = self.div(float(1.0), e);
+                    let inv = self.f(ptx::RCP_F32, [e]);
                     let sum = self.add(e, inv);
                     self.mul(sum, float(0.5))
                 };
-                // Delay overflow until the true result exceeds f32::MAX.
-                let adjusted = self.sub(abs, float(std::f32::consts::LN_2));
-                let large = self.exp(adjusted);
+                let large = self.half_exp_large(abs);
                 let big = self.pred(Comparison::Gt, abs, float(80.0));
                 let value = self.select(big, large, normal);
                 if op == Sinh {
@@ -262,12 +265,37 @@ impl Emitter<'_> {
             }
         }
     }
+
+    // For |x| > 80 the omitted exp(-|x|)/2 is far below f32 precision.
+    fn half_exp_large(&mut self, x: Value) -> Value {
+        const SHIFT: f64 = 128.0 * std::f64::consts::LN_2;
+        const HI: f32 = SHIFT as f32;
+        const LO: f32 = (SHIFT - HI as f64) as f32;
+        // Keep the exponent near zero at the overflow boundary. Scaling after
+        // ex2 avoids rounding a large base-2 exponent up to 128.
+        let reduced = self.sub(x, float(HI));
+        let reduced = self.sub(reduced, float(LO));
+        let fraction = self.exp(reduced);
+        let scaled = self.mul(fraction, float(f32::from_bits(0x7f00_0000))); // 2^127
+        // Resolve overflow by input so the SFU error cannot change whether
+        // the result is finite. This is the last f32 below 129 * ln(2).
+        let overflow = self.pred(Comparison::Gt, x, float(f32::from_bits(0x42b2_d4fc)));
+        let finite = self.f(
+            ptx::arithmetic(Arithmetic::Min, Ty::F32),
+            [scaled, float(f32::MAX)],
+        );
+        self.select(overflow, float(f32::INFINITY), finite)
+    }
+
     pub(crate) fn pow(&mut self, x: Value, y: Value) -> Value {
+        if matches!(y, Value::Float(bits) if bits == 2.0f32.to_bits()) {
+            return self.mul(x, x);
+        }
         let abs = self.abs(x);
         let ay = self.abs(y);
-        let log = self.log(abs);
+        let log = self.f(ptx::LG2_F32, [abs]);
         let exponent = self.mul(y, log);
-        let magnitude = self.exp(exponent);
+        let magnitude = self.f(ptx::EX2_F32, [exponent]);
         let truncated = self.f(ptx::convert(Rounding::IntegerZero, Ty::F32, Ty::F32), [y]);
         let integer = self.pred(Comparison::Eq, y, truncated);
         let small = self.pred(Comparison::Lt, ay, float(16777216.0));
@@ -322,9 +350,8 @@ impl Emitter<'_> {
         // quotient when its magnitude exceeds f32's integer precision.
         let x = self.abs(a);
         let original = self.abs(b);
-        let divisor = self.f(ptx::mov(Ty::F32), [original]);
         let end = self.label();
-        let up = self.label();
+        let subnormal = self.label();
         let down = self.label();
         let finish = self.label();
         let result = self.f(ptx::mov(Ty::F32), [float(f32::NAN)]);
@@ -336,12 +363,21 @@ impl Emitter<'_> {
         self.branch(end, Some(invalid), false);
         let small = self.pred(Comparison::Lt, x, original);
         self.branch(finish, Some(small), false);
-        self.mark(up);
-        let twice = self.mul(divisor, float(2.0));
-        let bigger = self.pred(Comparison::Gt, twice, x);
-        self.branch(down, Some(bigger), false);
-        self.emit(ptx::mov(Ty::F32), divisor.register(), [twice]);
-        self.branch(up, None, false);
+        let tiny_x = self.pred(Comparison::Lt, x, float(f32::MIN_POSITIVE));
+        self.branch(subnormal, Some(tiny_x), false);
+
+        // Scale the divisor directly to x's exponent. Multiplying a subnormal
+        // by 2^24 first exposes its normalized significand without rounding.
+        let tiny_b = self.pred(Comparison::Lt, original, float(f32::MIN_POSITIVE));
+        let scaled = self.mul(original, float(16_777_216.0));
+        let normalized = self.select(tiny_b, scaled, original);
+        let exponent = self.calc(ptx::AND_B32, Ty::B32, [x, uint(0x7f80_0000)]);
+        let significand = self.calc(ptx::AND_B32, Ty::B32, [normalized, uint(0x007f_ffff)]);
+        let aligned = self.calc(ptx::OR_B32, Ty::B32, [exponent, significand]);
+        let aligned = self.f(ptx::mov(Ty::B32), [aligned]);
+        let too_big = self.pred(Comparison::Gt, aligned, x);
+        let half = self.mul(aligned, float(0.5));
+        let divisor = self.select(too_big, half, aligned);
         self.mark(down);
         let subtract = self.pred(Comparison::Ge, x, divisor);
         let difference = self.sub(x, divisor);
@@ -350,14 +386,25 @@ impl Emitter<'_> {
             x.register(),
             [difference, x, subtract],
         );
-        let last = self.pred(Comparison::Eq, divisor, original);
-        self.branch(finish, Some(last), false);
+        let done = self.pred(Comparison::Lt, x, original);
+        self.branch(finish, Some(done), false);
         self.emit(
             ptx::arithmetic(Arithmetic::Mul, Ty::F32),
             divisor.register(),
             [divisor, float(0.5)],
         );
         self.branch(down, None, false);
+
+        self.mark(subnormal);
+        // Both operands count units of the least positive subnormal.
+        let x_bits = self.calc(ptx::mov(Ty::B32), Ty::U32, [x]);
+        let b_bits = self.calc(ptx::mov(Ty::B32), Ty::U32, [original]);
+        let remainder = self.calc(
+            ptx::arithmetic(Arithmetic::Rem, Ty::U32),
+            Ty::U32,
+            [x_bits, b_bits],
+        );
+        self.emit(ptx::mov(Ty::B32), x.register(), [remainder]);
         self.mark(finish);
         let signed = self.sign(x, a);
         self.emit(ptx::mov(Ty::F32), result.register(), [signed]);

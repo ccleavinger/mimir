@@ -332,11 +332,116 @@ fn cuda_shared_local_storage_barriers_and_device_calls() {
     assert_eq!(device.read(output.as_ref()).unwrap(), vec![2, 4, 6, 0]);
 }
 
+fn hyperbolic_kernel() -> KernelHandle {
+    use ScalarType::{F32, U32};
+    handle(
+        routine(
+            Header {
+                parameters: (0..3)
+                    .map(|id| Parameter {
+                        id: ParameterId(id),
+                        ty: buffer(F32, AddressSpace::Global),
+                    })
+                    .collect(),
+                variables: vec![value(0, U32), value(1, F32), value(2, F32), value(3, F32)],
+                ..Header::default()
+            },
+            vec![
+                eval(
+                    0,
+                    ValueOp::Builtin {
+                        builtin: Builtin::GlobalId,
+                        axis: Axis::X,
+                    },
+                ),
+                eval(
+                    1,
+                    ValueOp::Load {
+                        buffer: p(0),
+                        index: v(0),
+                    },
+                ),
+                eval(
+                    2,
+                    ValueOp::UnaryIntrinsic {
+                        op: UnaryIntrinsic::Sinh,
+                        value: v(1),
+                    },
+                ),
+                eval(
+                    3,
+                    ValueOp::UnaryIntrinsic {
+                        op: UnaryIntrinsic::Cosh,
+                        value: v(1),
+                    },
+                ),
+                Instruction::Store {
+                    buffer: p(1),
+                    index: v(0),
+                    value: v(2),
+                },
+                Instruction::Store {
+                    buffer: p(2),
+                    index: v(0),
+                    value: v(3),
+                },
+            ],
+        ),
+        vec![],
+    )
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device and driver"]
+fn cuda_hyperbolic_overflow_boundary() {
+    use ScalarType::F32;
+    let kernel = hyperbolic_kernel();
+    let x = f32::from_bits(0x42b2_d4fc);
+    let next = f32::from_bits(x.to_bits() + 1);
+    let inputs = [x, -x, next, -next];
+    let device = device();
+    let input = device
+        .clone()
+        .buffer(F32, &inputs.map(f32::to_bits))
+        .unwrap();
+    let sinh = device.clone().buffer(F32, &[0; 4]).unwrap();
+    let cosh = device.clone().buffer(F32, &[0; 4]).unwrap();
+    let arguments = [
+        Argument::Buffer(input.as_ref()),
+        Argument::Buffer(sinh.as_ref()),
+        Argument::Buffer(cosh.as_ref()),
+    ];
+    let launch = Launch::new(device.as_ref(), &kernel, &[], [1; 3], [4, 1, 1], &arguments).unwrap();
+    // Four threads access the four elements in each buffer.
+    unsafe { device.launch(&launch).unwrap() };
+    let sinh = device.read(sinh.as_ref()).unwrap();
+    let cosh = device.read(cosh.as_ref()).unwrap();
+    for (i, x) in inputs.into_iter().enumerate() {
+        for (actual, expected) in [
+            (f32::from_bits(sinh[i]), f64::from(x).sinh() as f32),
+            (f32::from_bits(cosh[i]), f64::from(x).cosh() as f32),
+        ] {
+            if expected.is_infinite() {
+                assert_eq!(actual, expected);
+            } else {
+                assert!(
+                    (actual / expected - 1.0).abs() <= 2e-6,
+                    "{x}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn hardware_kernels_compile_and_optionally_assemble_without_a_gpu() {
-    for (i, (kernel, constant_values)) in [(vector_kernel(), vec![]), (shared_kernel(), vec![4])]
-        .into_iter()
-        .enumerate()
+    for (i, (kernel, constant_values)) in [
+        (vector_kernel(), vec![]),
+        (shared_kernel(), vec![4]),
+        (hyperbolic_kernel(), vec![]),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let specialized = kernel
             .ir()

@@ -43,13 +43,21 @@ fn emit_function(
 /// launch-time special registers, so this output can be reused across block sizes.
 /// No CUDA toolkit, libdevice, LLVM, or GPU is required to generate PTX.
 pub fn compile(module: &ValidatedModule, specialized: &SpecializedKernel) -> Result<String> {
+    compile_scalar_checked(module, specialized, ptx::Target::Baseline)
+}
+
+fn compile_scalar_checked(
+    module: &ValidatedModule,
+    specialized: &SpecializedKernel,
+    target: ptx::Target,
+) -> Result<String> {
     verify_specialization(module, specialized)?;
     if matrix::requires_native_matrix(module, specialized) {
         return Err(CompileError(
             "explicit CUDA matrix instructions cannot use scalar lowering".into(),
         ));
     }
-    compile_scalar(module, specialized)
+    compile_scalar(module, specialized, target)
 }
 
 /// Compile against the device and launch geometry. A required native candidate
@@ -79,8 +87,17 @@ pub fn compile_cuda(
                 .into(),
         ));
     }
+    let scalar_target = if target.supports_mma() {
+        ptx::Target::Ampere
+    } else if target.compute_capability >= [7, 5] && target.driver_version >= 11000 {
+        ptx::Target::Turing
+    } else if target.supports_wmma() {
+        ptx::Target::Volta
+    } else {
+        ptx::Target::Baseline
+    };
     Ok(CudaCode {
-        ptx: compile_scalar(module, specialized)?,
+        ptx: compile_scalar(module, specialized, scalar_target)?,
         native_matrix: false,
         matrix_form: None,
     })
@@ -185,7 +202,11 @@ fn verify_specialization(module: &ValidatedModule, specialized: &SpecializedKern
     Ok(())
 }
 
-fn compile_scalar(module: &ValidatedModule, specialized: &SpecializedKernel) -> Result<String> {
+fn compile_scalar(
+    module: &ValidatedModule,
+    specialized: &SpecializedKernel,
+    target: ptx::Target,
+) -> Result<String> {
     if let Some(lowered) = module
         .lower_reg_tiles(specialized.kernel_index, &specialized.constant_values)
         .map_err(|e| CompileError(e.to_string()))?
@@ -193,7 +214,7 @@ fn compile_scalar(module: &ValidatedModule, specialized: &SpecializedKernel) -> 
         let spec = lowered
             .specialize_kernel(0, &specialized.constant_values)
             .map_err(|e| CompileError(e.to_string()))?;
-        return compile(&lowered, &spec);
+        return compile_scalar_checked(&lowered, &spec, target);
     }
     if let Some(lowered) = module
         .lower_mem_tiles(specialized.kernel_index, &specialized.constant_values)
@@ -202,7 +223,7 @@ fn compile_scalar(module: &ValidatedModule, specialized: &SpecializedKernel) -> 
         let spec = lowered
             .specialize_kernel(0, &specialized.constant_values)
             .map_err(|e| CompileError(e.to_string()))?;
-        return compile(&lowered, &spec);
+        return compile_scalar_checked(&lowered, &spec, target);
     }
     let names: BTreeMap<_, _> = specialized
         .functions
@@ -229,11 +250,7 @@ fn compile_scalar(module: &ValidatedModule, specialized: &SpecializedKernel) -> 
         true,
         Emitter::new(&specialized.kernel, &names),
     ));
-    ptx::Module {
-        target: ptx::Target::Baseline,
-        functions,
-    }
-    .render()
+    ptx::Module { target, functions }.render()
 }
 
 fn same_specialization(a: &SpecializedRoutine, b: &SpecializedRoutine) -> bool {

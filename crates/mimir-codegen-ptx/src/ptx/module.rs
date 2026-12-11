@@ -8,6 +8,7 @@ use std::fmt::Write;
 pub enum Target {
     Baseline,
     Volta,
+    Turing,
     Ampere,
 }
 
@@ -77,6 +78,7 @@ impl Module {
         let mut out = match self.target {
             Target::Baseline => ".version 6.0\n.target sm_50\n.address_size 64\n\n",
             Target::Volta => ".version 6.3\n.target sm_70\n.address_size 64\n\n",
+            Target::Turing => ".version 7.0\n.target sm_75\n.address_size 64\n\n",
             Target::Ampere => ".version 7.0\n.target sm_80\n.address_size 64\n\n",
         }
         .to_owned();

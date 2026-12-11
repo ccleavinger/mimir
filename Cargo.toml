@@ -35,6 +35,6 @@ serde = "1.0"
 ## low level stuff
 
 ## proc macro and parsing stuff
-syn = { version = "2.0", features = ["full"] }
+syn = { version = "3.0", features = ["full"] }
 quote = "1.0"
 proc-macro2 = { version = "1.0", features = ["span-locations"] }

@@ -87,10 +87,13 @@ impl Program {
             let f: Vec<_> = bits.iter().map(|b| f32::from_bits(*b)).collect();
             let result = match op {
                 "mov.f32" | "mov.b32" | "mov.pred" | "mov.u32" => bits[0],
+                "rem.u32" => bits[0] % bits[1],
                 "add.rn.f32" => (f[0] + f[1]).to_bits(),
                 "sub.rn.f32" => (f[0] - f[1]).to_bits(),
                 "mul.rn.f32" => (f[0] * f[1]).to_bits(),
                 "div.rn.f32" => (f[0] / f[1]).to_bits(),
+                "rcp.rn.f32" => f[0].recip().to_bits(),
+                "min.f32" => f[0].min(f[1]).to_bits(),
                 "fma.rn.f32" => f[0].mul_add(f[1], f[2]).to_bits(),
                 "abs.f32" => f[0].abs().to_bits(),
                 "neg.f32" => (-f[0]).to_bits(),
@@ -225,6 +228,14 @@ fn unary_math_matches_host_across_domains_and_extremes() {
 #[test]
 fn atan2_signed_zeros_infinities_and_quadrants() {
     let p = Program::new(|e| e.atan2(input(0), input(1)));
+    assert_eq!(
+        p.instructions
+            .iter()
+            .filter(|line| line.starts_with("div.rn.f32 "))
+            .count(),
+        2
+    );
+    assert!(!p.instructions.iter().any(|line| line.starts_with("rcp.")));
     let values = [
         f32::NEG_INFINITY,
         -1e30,
@@ -250,6 +261,15 @@ fn atan2_signed_zeros_infinities_and_quadrants() {
 #[test]
 fn pow_special_values_and_negative_integral_exponents() {
     let p = Program::new(|e| e.pow(input(0), input(1)));
+    assert_eq!(
+        p.instructions
+            .iter()
+            .filter(|line| line.starts_with("mul.rn.f32 "))
+            .count(),
+        1
+    );
+    let square = Program::new(|e| e.pow(input(0), float(2.0)));
+    assert_eq!(square.instructions.len(), 1);
     let values = [
         f32::NEG_INFINITY,
         -10.0,
@@ -268,8 +288,22 @@ fn pow_special_values_and_negative_integral_exponents() {
         f32::NAN,
     ];
     for x in values {
+        close(square.run(x, 0.0), x * x, 0.0);
         for y in values {
             close(p.run(x, y), x.powf(y), 2e-5);
+        }
+    }
+}
+
+#[test]
+fn hyperbolic_overflow_boundary() {
+    let sinh = Program::new(|e| e.unary_math(UnaryIntrinsic::Sinh, input(0)));
+    let cosh = Program::new(|e| e.unary_math(UnaryIntrinsic::Cosh, input(0)));
+    for bits in 0x42b2_d4ec..=0x42b2_d50c {
+        let magnitude = f32::from_bits(bits);
+        for x in [magnitude, -magnitude] {
+            close(sinh.run(x, 0.0), f64::from(x).sinh() as f32, 2e-6);
+            close(cosh.run(x, 0.0), f64::from(x).cosh() as f32, 2e-6);
         }
     }
 }
@@ -287,7 +321,11 @@ fn floating_remainder_handles_large_quotients_and_subnormals() {
         -0.0,
         0.0,
         f32::from_bits(1),
+        f32::from_bits(3),
+        f32::from_bits(0x0060_0000),
+        f32::from_bits(0x007f_ffff),
         f32::MIN_POSITIVE,
+        f32::from_bits(0x0080_0001),
         0.1,
         3.0,
         10.0,

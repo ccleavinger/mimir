@@ -665,7 +665,7 @@ mod cuda_matrix_tests {
         )
         .unwrap();
         assert!(!fallback.native_matrix);
-        assert!(fallback.ptx.starts_with(".version 6.0\n.target sm_50"));
+        assert!(fallback.ptx.starts_with(".version 7.0\n.target sm_75"));
         assert!(compile_case(portable::fp16, &[16, 8, 16], sm75, MatrixMode::Native).is_err());
         assert!(compile_case(
             portable::fp16,

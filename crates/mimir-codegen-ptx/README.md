@@ -30,9 +30,12 @@ from the emitted multiply-accumulate instruction.
 
 ## Output and ABI
 
-- Scalar `compile` emits deterministic PTX 6.0 targeting `sm_50`. Native
-  `compile_cuda` emits PTX 6.3 targeting `sm_70` for Volta-class WMMA and PTX
-  7.0 targeting `sm_80` for Ampere-class MMA and WMMA. The ABI uses 64-bit
+- Scalar `compile` emits deterministic PTX 6.0 targeting `sm_50`.
+  `compile_cuda` selects the scalar module target from the device and driver:
+  PTX 7.0 for `sm_75` or `sm_80` with CUDA 11, PTX 6.3 for `sm_70`
+  with CUDA 10, and PTX 6.0 for the baseline. Native matrix lowering emits
+  PTX 6.3 for Volta-class WMMA or PTX 7.0 for Ampere-class MMA and WMMA.
+  The ABI uses 64-bit
   addresses and the visible entry name `mimir_kernel` (`ENTRY_NAME`).
 - Kernel arguments follow `Header::parameters` order. Buffers are 64-bit generic
   device pointers, without slice lengths. Scalars occupy 32 bits; bool parameters
