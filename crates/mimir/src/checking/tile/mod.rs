@@ -1,5 +1,6 @@
 mod mem;
 mod reg;
 
-pub use mem::{Layout, MemTile, tile_copy};
-pub use reg::{Accumulator, MatrixA, MatrixB, RegTile, matmul_add};
+mimir_macros::__export_checking_tiles!();
+
+mimir_macros::__define_checking_intrinsics!();

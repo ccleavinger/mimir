@@ -200,11 +200,16 @@ impl RoutineBuilder {
                                             _ => unreachable!("checked CUDA matrix witness"),
                                         });
                                     }
-                                    ir::ValueOp::MatMulAdd {
-                                        a: self.locals[a].0,
-                                        b: self.locals[b].0,
-                                        accumulator: self.locals[accumulator].0,
-                                    }
+                                    mimir_ir::operations::matmul_add(
+                                        self.locals[a].into(),
+                                        self.locals[b].into(),
+                                        self.locals[accumulator].into(),
+                                    )
+                                    .map_err(|error| LoweringError {
+                                        span: s.span.clone(),
+                                        message: error.to_string(),
+                                    })?
+                                    .0
                                 }
                                 RegTileExpr::Alias(source) => {
                                     ir::ValueOp::Copy(self.locals[source].0)
@@ -323,10 +328,15 @@ impl RoutineBuilder {
                             source,
                             destination,
                         } => {
-                            self.emit(ir::Instruction::TileCopy {
-                                source: self.locals[source].0,
-                                destination: self.locals[destination].0,
-                            });
+                            let copy = mimir_ir::operations::tile_copy(
+                                self.locals[source].into(),
+                                self.locals[destination].into(),
+                            )
+                            .map_err(|error| LoweringError {
+                                span: s.span.clone(),
+                                message: error.to_string(),
+                            })?;
+                            self.emit(copy);
                         }
                         MimirKernelStmt::TileStore { view, index, value } => {
                             let view = self.locals[view].0;

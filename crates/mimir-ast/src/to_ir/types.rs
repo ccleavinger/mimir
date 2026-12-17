@@ -1,14 +1,7 @@
 use super::*;
 
 pub(super) fn scalar(t: PrimitiveTy) -> ir::ScalarType {
-    match t {
-        PrimitiveTy::Int32 => ir::ScalarType::I32,
-        PrimitiveTy::Uint32 => ir::ScalarType::U32,
-        PrimitiveTy::Float32 => ir::ScalarType::F32,
-        PrimitiveTy::Float16 => ir::ScalarType::F16,
-        PrimitiveTy::BFloat16 => ir::ScalarType::BF16,
-        PrimitiveTy::Bool => ir::ScalarType::Bool,
-    }
+    t.into()
 }
 
 pub(super) fn literal(t: Literal) -> ir::Literal {

@@ -3,6 +3,8 @@ use mimir_rs_compiler::SourceFunction;
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::parse_macro_input;
+
+mod checking;
 struct SourceModule {
     vis: syn::Visibility,
     ident: syn::Ident,
@@ -33,8 +35,7 @@ impl syn::parse::Parse for SourceModule {
 pub fn mimir_global(attr: TokenStream, item: TokenStream) -> TokenStream {
     let _ = parse_macro_input!(attr as syn::parse::Nothing);
     let input = parse_macro_input!(item as SourceFunction);
-    let checking =
-        mimir_rs_compiler::checking::scope([mimir_rs_compiler::checking::function(&input)]);
+    let checking = checking::scope([checking::function(&input)]);
     let result = (|| {
         let ast = mimir_rs_compiler::frontend::parse_kernel_source(&input)?;
         let validated = ast.validate().map_err(|e| input.error(e.span, e.message))?;
@@ -77,12 +78,7 @@ pub fn mimir_global(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn mimir_module(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as SourceModule);
-    let checking = mimir_rs_compiler::checking::scope(
-        input
-            .functions
-            .iter()
-            .map(mimir_rs_compiler::checking::function),
-    );
+    let checking = checking::scope(input.functions.iter().map(checking::function));
     let result = (|| -> syn::Result<proc_macro2::TokenStream> {
         let mut functions = vec![];
         for mut f in input.functions {
@@ -141,4 +137,56 @@ pub fn launch(input: TokenStream) -> TokenStream {
     launch::expand(input.into())
         .unwrap_or_else(|e| e.to_compile_error())
         .into()
+}
+
+mod checking_items;
+
+#[doc(hidden)]
+#[proc_macro]
+pub fn __define_checking_intrinsics(input: TokenStream) -> TokenStream {
+    let _ = parse_macro_input!(input as syn::parse::Nothing);
+    checking_items::intrinsics().into()
+}
+
+#[doc(hidden)]
+#[proc_macro]
+pub fn __define_checking_engines(input: TokenStream) -> TokenStream {
+    let _ = parse_macro_input!(input as syn::parse::Nothing);
+    checking_items::engines().into()
+}
+
+#[doc(hidden)]
+#[proc_macro]
+pub fn __export_checking_api(input: TokenStream) -> TokenStream {
+    let _ = parse_macro_input!(input as syn::parse::Nothing);
+    checking_items::root_export().into()
+}
+
+#[doc(hidden)]
+#[proc_macro]
+pub fn __export_checking_intrinsics(input: TokenStream) -> TokenStream {
+    let _ = parse_macro_input!(input as syn::parse::Nothing);
+    checking_items::checking_exports().into()
+}
+
+mod checking_tiles;
+
+#[doc(hidden)]
+#[proc_macro]
+pub fn __define_checking_tile(input: TokenStream) -> TokenStream {
+    let module = parse_macro_input!(input as syn::Ident);
+    checking_tiles::module(module)
+        .unwrap_or_else(|error| error.to_compile_error())
+        .into()
+}
+
+#[doc(hidden)]
+#[proc_macro]
+pub fn __export_checking_tiles(input: TokenStream) -> TokenStream {
+    let scope = if input.is_empty() {
+        None
+    } else {
+        Some(parse_macro_input!(input as syn::Ident))
+    };
+    checking_tiles::exports(scope).into()
 }

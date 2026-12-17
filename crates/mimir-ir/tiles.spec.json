@@ -1,0 +1,213 @@
+[
+  {
+    "module": "mem",
+    "name": "MemTile",
+    "markers": ["ReadOnly", "ReadWrite"],
+    "reexport_layout": true,
+    "exports": ["Layout", "MemTile"],
+    "generics": [{"lifetime": "a"}, {"type": "T"}, {"type": "Access", "default": "ReadOnly"}],
+    "phantom_field": "_borrow",
+    "phantom_types": [{"reference": "T", "lifetime": "a"}, "Access"],
+    "copy_without_bounds": false,
+    "trap": "GPU memory view intrinsic",
+    "docs": [
+      "A non-owning two-dimensional kernel memory view. Metadata bindings are",
+      "immutable; writable views can store through their underlying buffer.",
+      "",
+      "Strides and coordinates are measured in elements. All accesses are strict:",
+      "the caller of the unsafe GPU launch must ensure bounds, representable u32",
+      "element offsets, and freedom from races. There is no implicit tail masking.",
+      "These intrinsic methods cannot execute on the host."
+    ],
+    "impls": [
+      {
+        "target": {"apply": "MemTile", "arguments": [{"lifetime": "a"}, "T"]},
+        "generics": [{"lifetime": "a"}, {"type": "T"}],
+        "methods": [
+          {
+            "name": "from_slice",
+            "parameters": [
+              {"name": "buffer", "type": {"reference": {"slice": "T"}, "lifetime": "a"}},
+              {"name": "rows", "type": "usize"},
+              {"name": "cols", "type": "usize"},
+              {"name": "layout", "type": "Layout"}
+            ],
+            "result": "Self"
+          },
+          {
+            "name": "from_slice_mut",
+            "parameters": [
+              {"name": "buffer", "type": {"reference": {"slice": "T"}, "lifetime": "a", "mutable": true}},
+              {"name": "rows", "type": "usize"},
+              {"name": "cols", "type": "usize"},
+              {"name": "layout", "type": "Layout"}
+            ],
+            "result": {"apply": "MemTile", "arguments": [{"lifetime": "a"}, "T", "ReadWrite"]}
+          },
+          {
+            "name": "from_strided",
+            "parameters": [
+              {"name": "buffer", "type": {"reference": {"slice": "T"}, "lifetime": "a"}},
+              {"name": "rows", "type": "usize"},
+              {"name": "cols", "type": "usize"},
+              {"name": "row_stride", "type": "usize"},
+              {"name": "col_stride", "type": "usize"}
+            ],
+            "result": "Self"
+          },
+          {
+            "name": "from_strided_mut",
+            "parameters": [
+              {"name": "buffer", "type": {"reference": {"slice": "T"}, "lifetime": "a", "mutable": true}},
+              {"name": "rows", "type": "usize"},
+              {"name": "cols", "type": "usize"},
+              {"name": "row_stride", "type": "usize"},
+              {"name": "col_stride", "type": "usize"}
+            ],
+            "result": {"apply": "MemTile", "arguments": [{"lifetime": "a"}, "T", "ReadWrite"]}
+          }
+        ]
+      },
+      {
+        "target": {"apply": "MemTile", "arguments": [{"lifetime": "_"}, "T", "A"]},
+        "generics": [{"type": "T", "bound": "Copy"}, {"type": "A"}],
+        "methods": [
+          {
+            "name": "slice",
+            "parameters": [
+              {"name": "row", "type": "usize"},
+              {"name": "col", "type": "usize"},
+              {"name": "rows", "type": "usize"},
+              {"name": "cols", "type": "usize"}
+            ],
+            "result": {"apply": "MemTile", "arguments": [{"lifetime": "_"}, "T", "A"]},
+            "receiver": "Borrow"
+          },
+          {
+            "name": "transpose",
+            "parameters": [],
+            "result": {"apply": "MemTile", "arguments": [{"lifetime": "_"}, "T", "A"]},
+            "receiver": "Borrow"
+          },
+          {
+            "name": "load",
+            "parameters": [{"name": "row", "type": "usize"}, {"name": "col", "type": "usize"}],
+            "result": "T",
+            "receiver": "Borrow"
+          }
+        ]
+      },
+      {
+        "target": {"apply": "MemTile", "arguments": [{"lifetime": "_"}, "T", "ReadWrite"]},
+        "generics": [{"type": "T"}],
+        "methods": [
+          {
+            "name": "store",
+            "parameters": [{"name": "row", "type": "usize"}, {"name": "col", "type": "usize"}, {"name": "value", "type": "T"}],
+            "receiver": "Borrow"
+          }
+        ]
+      }
+    ],
+    "imports": []
+  },
+  {
+    "module": "reg",
+    "name": "RegTile",
+    "markers": ["MatrixA", "MatrixB", "Accumulator"],
+    "reexport_layout": false,
+    "exports": ["MatrixA", "MatrixB", "Accumulator", "RegTile"],
+    "generics": [{"type": "Role"}, {"type": "T"}],
+    "phantom_field": "_marker",
+    "phantom_types": ["Role", "T"],
+    "copy_without_bounds": true,
+    "trap": "GPU matrix intrinsic",
+    "docs": [
+      "Immutable, owning logical matrix value; its physical lane layout is opaque.",
+      "Kernel-local only: not a function argument, return value, or buffer element.",
+      "A mutable binding can carry snapshots across control flow. Incoming values",
+      "at a join must agree on role, element type, and specialized shape.",
+      "Current operands are f32/f16/bf16, with f32 accumulation. Scalar emulation",
+      "widens operands to f32, then multiplies and accumulates in increasing K order."
+    ],
+    "impls": [
+      {
+        "target": {"apply": "RegTile", "arguments": ["MatrixA", "T"]},
+        "generics": [{"type": "T"}],
+        "methods": [
+          {
+            "name": "load_a",
+            "parameters": [
+              {
+                "name": "view",
+                "type": {"reference": {"apply": "MemTile", "arguments": [{"lifetime": "_"}, "T", "A"]}}
+              },
+              {"name": "rows", "type": "usize"},
+              {"name": "cols", "type": "usize"}
+            ],
+            "result": "Self",
+            "generics": [{"type": "A"}]
+          }
+        ]
+      },
+      {
+        "target": {"apply": "RegTile", "arguments": ["MatrixB", "T"]},
+        "generics": [{"type": "T"}],
+        "methods": [
+          {
+            "name": "load_b",
+            "parameters": [
+              {
+                "name": "view",
+                "type": {"reference": {"apply": "MemTile", "arguments": [{"lifetime": "_"}, "T", "A"]}}
+              },
+              {"name": "rows", "type": "usize"},
+              {"name": "cols", "type": "usize"}
+            ],
+            "result": "Self",
+            "generics": [{"type": "A"}]
+          }
+        ]
+      },
+      {
+        "target": {"apply": "RegTile", "arguments": ["Accumulator", "f32"]},
+        "generics": [],
+        "methods": [
+          {
+            "name": "fill",
+            "parameters": [
+              {"name": "rows", "type": "usize"},
+              {"name": "cols", "type": "usize"},
+              {"name": "value", "type": "f32"}
+            ],
+            "result": "Self"
+          },
+          {
+            "name": "load_acc",
+            "parameters": [
+              {
+                "name": "view",
+                "type": {"reference": {"apply": "MemTile", "arguments": [{"lifetime": "_"}, "f32", "A"]}}
+              },
+              {"name": "rows", "type": "usize"},
+              {"name": "cols", "type": "usize"}
+            ],
+            "result": "Self",
+            "generics": [{"type": "A"}]
+          },
+          {
+            "name": "store",
+            "parameters": [
+              {
+                "name": "view",
+                "type": {"reference": {"apply": "MemTile", "arguments": [{"lifetime": "_"}, "f32", "ReadWrite"]}}
+              }
+            ],
+            "receiver": "Borrow"
+          }
+        ]
+      }
+    ],
+    "imports": [["super", "MemTile"], ["super", "mem", "ReadWrite"]]
+  }
+]

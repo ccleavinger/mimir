@@ -262,31 +262,13 @@ impl Context<'_> {
                 });
             }
             ValueOp::MatMulAdd { a, b, accumulator } => {
-                let Type::RegTile {
-                    element,
-                    role: MatrixRole::MatrixA,
-                } = self.operand(*a)?
-                else {
-                    return Err(ValidationError("matrix multiply requires A tile".into()));
-                };
-                ensure(
-                    element.is_float()
-                        && self.operand(*b)?
-                            == Type::RegTile {
-                                element,
-                                role: MatrixRole::MatrixB,
-                            },
-                    "matrix multiply requires matching A/B types",
-                )?;
-                ensure(
-                    self.operand(*accumulator)?
-                        == Type::RegTile {
-                            element: F32,
-                            role: MatrixRole::Accumulator,
-                        },
-                    "matrix multiply requires f32 accumulator",
-                )?;
-                return self.operand(*accumulator);
+                let (_, ty) = crate::operations::matmul_add(
+                    (*a, self.operand(*a)?).into(),
+                    (*b, self.operand(*b)?).into(),
+                    (*accumulator, self.operand(*accumulator)?).into(),
+                )
+                .map_err(|error| ValidationError(error.to_string()))?;
+                return Ok(ty);
             }
             ValueOp::MemTile {
                 buffer,
@@ -766,30 +748,11 @@ fn validate_routine<'a>(
                     source,
                     destination,
                 } => {
-                    let source_ty = ctx.operand(*source)?;
-                    let destination_ty = ctx.operand(*destination)?;
-                    let (
-                        Type::MemTile {
-                            element: a,
-                            space: AddressSpace::Global,
-                            access: sa,
-                        },
-                        Type::MemTile {
-                            element: b,
-                            space: AddressSpace::Workgroup,
-                            access: da,
-                        },
-                    ) = (source_ty, destination_ty)
-                    else {
-                        return Err(ValidationError(
-                            "tile copy requires a global source and shared destination".into(),
-                        ));
-                    };
-                    ensure(a == b, "tile copy element types must match")?;
-                    ensure(
-                        sa.can_read() && da.can_write(),
-                        "tile copy violates permissions",
-                    )?;
+                    crate::operations::tile_copy(
+                        (*source, ctx.operand(*source)?).into(),
+                        (*destination, ctx.operand(*destination)?).into(),
+                    )
+                    .map_err(|error| ValidationError(error.to_string()))?;
                 }
                 Instruction::CopyElement {
                     source,

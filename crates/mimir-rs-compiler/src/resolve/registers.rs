@@ -30,16 +30,9 @@ impl Resolver {
         let E::Call(callee, args) = &e.kind else {
             return Ok(None);
         };
-        use mimir_ir::flat::CapabilityKind::{MmaSync, Wmma};
         let explicit = match &callee.kind {
             E::Field(receiver, method) => {
-                let intrinsic = match method.as_str() {
-                    "mma_f16_m16n8k16" => Some((MmaSync, PrimitiveTy::Float16)),
-                    "mma_bf16_m16n8k16" => Some((MmaSync, PrimitiveTy::BFloat16)),
-                    "mma_f16_m16n16k16" => Some((Wmma, PrimitiveTy::Float16)),
-                    _ => None,
-                };
-                if let Some((capability, element)) = intrinsic {
+                if let Some((capability, method)) = mimir_ir::engines::matrix_intrinsic(method) {
                     let id = self.local(receiver)?;
                     if !matches!(self.types.get(&id), Some(ResolvedTy::Capability(kind)) if *kind == capability)
                     {
@@ -48,39 +41,46 @@ impl Resolver {
                             &format!("expected a {capability:?} capability witness"),
                         ));
                     }
-                    Some((id, capability, element))
+                    Some((id, capability, method.input))
                 } else {
                     None
                 }
             }
             _ => None,
         };
-        if explicit.is_some() || matches!(&callee.kind, E::Path(path) if path == &["matmul_add"]) {
-            if args.len() != 3 {
-                return Err(self.error(&e.span, "matmul_add requires A, B and accumulator"));
+        use mimir_ir::operations::{MATMUL_ADD, OperandType};
+        if explicit.is_some()
+            || matches!(&callee.kind, E::Path(path) if path.as_slice() == [MATMUL_ADD.name])
+        {
+            if args.len() != MATMUL_ADD.arity() {
+                return Err(self.error(&e.span, MATMUL_ADD.arity_error));
             }
             let a = self.local(&args[0])?;
             let b = self.local(&args[1])?;
             let accumulator = self.local(&args[2])?;
-            let (at, ar) = self.register_type(a, &e.span)?;
-            let (bt, br) = self.register_type(b, &e.span)?;
-            let ct = self.register_type(accumulator, &e.span)?;
-            if ar != MatrixA
-                || br != MatrixB
-                || at != bt
-                || ct != (PrimitiveTy::Float32, Accumulator)
-            {
-                return Err(self.error(
-                    &e.span,
-                    "matrix multiply requires matching A/B element types and an f32 accumulator",
-                ));
-            }
-            if explicit.is_some_and(|(_, _, element)| at != element) {
+            let a_ty = self.register_type(a, &e.span)?;
+            let b_ty = self.register_type(b, &e.span)?;
+            let acc_ty = self.register_type(accumulator, &e.span)?;
+            let tile = |(element, role): (PrimitiveTy, MatrixRole)| OperandType::RegisterTile {
+                element: element.into(),
+                role,
+            };
+            MATMUL_ADD
+                .check(&[tile(a_ty), tile(b_ty), tile(acc_ty)])
+                .map_err(|error| {
+                    self.error(
+                        error.operand.map_or(&e.span, |index| &args[index].span),
+                        error.message,
+                    )
+                })?;
+            if explicit.is_some_and(|(_, _, element)| mimir_ir::flat::ScalarType::from(a_ty.0) != element) {
                 return Err(self.error(
                     &e.span,
                     "matrix input type does not match the explicit CUDA intrinsic",
                 ));
             }
+            let (element, role) =
+                [a_ty, b_ty, acc_ty][MATMUL_ADD.result_from.expect("matmul has a result")];
             return Ok(Some((
                 RegTileExpr::MulAdd {
                     a,
@@ -88,8 +88,8 @@ impl Resolver {
                     accumulator,
                     cuda_witness: explicit.map(|(id, capability, _)| (id, capability)),
                 },
-                PrimitiveTy::Float32,
-                Accumulator,
+                element,
+                role,
             )));
         }
         let E::Path(path) = &callee.kind else {

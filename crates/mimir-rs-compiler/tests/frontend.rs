@@ -143,19 +143,6 @@ fn low_precision_formats_are_distinct_and_conversions_are_explicit() {
 }
 
 #[test]
-fn checking_body_preserves_names_and_normalizes_gpu_syntax() {
-    let function: mimir_rs_compiler::SourceFunction = syn::parse_str("fn test<const N:usize>(a:&mut [F16]) { #[shared] let mut stage=[0usize;N]; a[0usize]=1.0f32 as F16; }").unwrap();
-    let tokens = mimir_rs_compiler::checking::function(&function);
-    syn::parse2::<syn::ItemFn>(tokens.clone()).unwrap();
-    let expanded = tokens.to_string();
-    assert!(!expanded.contains("# [shared]"));
-    assert!(expanded.contains(":: std :: vec !"));
-    assert!(expanded.contains(":: mimir :: F16"));
-    assert!(!expanded.contains("as usize"));
-    assert!(expanded.contains(":: mimir :: __check :: cast"));
-}
-
-#[test]
 fn memory_views_reject_invalid_sources_permissions_and_coordinates() {
     for (source, message) in [
         (
@@ -244,6 +231,10 @@ fn capability_matches_enforce_engine_scope_alias_rules_and_exhaustiveness() {
     for (text, expected) in [
         (
             "fn bad(){match matrix_engine.capability::<Tma>(){Capability::Capable(t)=>{t.require();},Capability::Fallback=>{}}}",
+            "wrong engine",
+        ),
+        (
+            "fn bad(){match copy_engine.capability::<Wmma>(){Capability::Capable(t)=>{t.require();},Capability::Fallback=>{}}}",
             "wrong engine",
         ),
         (
@@ -443,14 +434,86 @@ fn usize_inference_and_explicit_casts_keep_unsigned_data_operations_valid() {
     }
 }
 #[test]
-fn shadow_function_preserves_rust_usize_and_does_not_insert_index_or_step_casts() {
-    let f: syn::Result<mimir_rs_compiler::SourceFunction> = syn::parse_str(
-        "fn gpu<const N:usize>(a:&mut [u32]){let i:usize=0usize;a[i]=1u32;for j in (0usize..N).step_by(1usize){a[j]=2u32;}}",
+fn registered_tile_operations_match_direct_ir_construction() {
+    use mimir_ir::{
+        flat::{Access, Instruction, Operand, Type, Variable},
+        operations::{TypedOperand, matmul_add, tile_copy},
+    };
+
+    let kernel = function(
+        "fn registry(a: &[f32], b: &[f32]) {
+            let source = MemTile::from_slice(a, 2, 2, Layout::RowMajor);
+            #[shared]
+            let mut shared = [0.0f32; 4];
+            let destination = MemTile::from_slice_mut(shared, 2, 2, Layout::RowMajor);
+            tile_copy(source, destination);
+            syncthreads();
+            let bv = MemTile::from_slice(b, 2, 2, Layout::RowMajor);
+            let a_tile = RegTile::load_a(destination, 2, 2);
+            let b_tile = RegTile::load_b(bv, 2, 2);
+            let acc = RegTile::fill(2, 2, 0.0);
+            let _result = matmul_add(a_tile, b_tile, acc);
+        }",
     );
-    let expanded = mimir_rs_compiler::checking::function(&f.unwrap()).to_string();
-    assert!(expanded.contains("N : usize"));
-    assert!(expanded.contains("i : usize"));
-    assert!(!expanded.contains("as usize"));
-    assert!(expanded.contains("a [i]"));
-    assert!(expanded.contains("step_by (1usize)"));
+    let module = compile_module(&[(kernel, true)]).unwrap();
+    let validated = module.validate().unwrap();
+    let routine = &validated.module().kernels[0].routine;
+    let mut views = Vec::new();
+    let mut registers = Vec::new();
+    for variable in &routine.header.variables {
+        if let Variable::Value { id, ty } = variable {
+            let typed = TypedOperand {
+                operand: Operand::Value(*id),
+                ty: *ty,
+            };
+            match ty {
+                Type::MemTile { .. } => views.push(typed),
+                Type::RegTile { .. } => registers.push(typed),
+                _ => {}
+            }
+        }
+    }
+    let copy = tile_copy(views[0], views[1]).unwrap();
+    let (matrix, result_type) = matmul_add(registers[0], registers[1], registers[2]).unwrap();
+    assert_eq!(result_type, registers[3].ty);
+    let instructions: Vec<_> = routine
+        .body
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .collect();
+    let copy_index = instructions.iter().position(|inst| **inst == copy).unwrap();
+    assert_eq!(instructions[copy_index + 1], &Instruction::Barrier);
+    assert_eq!(
+        instructions
+            .iter()
+            .filter(|inst| ***inst == Instruction::Barrier)
+            .count(),
+        1
+    );
+    assert!(instructions.iter().any(|inst| matches!(
+        inst, Instruction::Value { result, op } if Operand::Value(*result) == registers[3].operand && *op == matrix
+    )));
+
+    let mut read_only = views[1];
+    if let Type::MemTile { access, .. } = &mut read_only.ty {
+        *access = Access::Read;
+    }
+    let error = tile_copy(views[0], read_only).unwrap_err();
+    assert_eq!(error.operand, Some(1));
+    assert!(error.message.contains("writable destination"));
+    let error = matmul_add(registers[1], registers[0], registers[2]).unwrap_err();
+    assert_eq!(error.operand, Some(0));
+    assert!(error.message.contains("matching A/B"));
+
+    // Round-trip through the existing artifact and compare canonical identity.
+    let bytes = validated.module().to_bytes().unwrap();
+    let reloaded = mimir_ir::flat::Module::from_bytes(&bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+    assert_eq!(
+        validated.kernel_hash(0).unwrap(),
+        reloaded.kernel_hash(0).unwrap()
+    );
 }

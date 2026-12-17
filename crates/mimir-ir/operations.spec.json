@@ -1,0 +1,88 @@
+[
+  {
+    "name": "tile_copy",
+    "operands": [
+      {
+        "name": "source",
+        "kind": "memory_tile",
+        "access": "read",
+        "space": "Global",
+        "element": "T",
+        "checking_access": "Generic"
+      },
+      {
+        "name": "destination",
+        "kind": "memory_tile",
+        "access": "write",
+        "space": "Workgroup",
+        "element": "T",
+        "checking_access": "ReadWrite"
+      }
+    ],
+    "collective": "Workgroup",
+    "space_error": "tile copy requires a global source and shared destination",
+    "arity_error": "tile_copy requires source and destination views",
+    "checking": {
+      "visibility": "Public",
+      "element_bound": "Copy",
+      "argument_passing": [
+        "Borrow",
+        "Borrow"
+      ],
+      "trap": "GPU intrinsic tile_copy",
+      "docs": [
+        "Distribute a global-to-shared copy over every invocation of the workgroup.",
+        "Each invocation completes its own stores before returning. All invocations",
+        "must call with identical views/shapes. Use an explicit `syncthreads()` before",
+        "cross-invocation consumption or shared-stage reuse. Bounds are strict and",
+        "destination element addresses must be distinct. Shapes/types must match.",
+        "The logical element count and element-address arithmetic must fit u32.",
+        "This intrinsic preserves storage bits and does not perform type conversion."
+      ],
+      "export_in_checking": true,
+      "export_at_root": true
+    }
+  },
+  {
+    "name": "matmul_add",
+    "operands": [
+      {
+        "name": "a",
+        "kind": "register_tile",
+        "role": "MatrixA",
+        "element": "T",
+        "float": true,
+        "role_error": "matrix multiply requires A tile and matching A/B operand types"
+      },
+      {
+        "name": "b",
+        "kind": "register_tile",
+        "role": "MatrixB",
+        "element": "T",
+        "role_error": "matrix multiply requires matching A/B operand types and a B tile"
+      },
+      {
+        "name": "accumulator",
+        "kind": "register_tile",
+        "role": "Accumulator",
+        "element": "F32",
+        "role_error": "matrix multiply requires an f32 accumulator"
+      }
+    ],
+    "result_from": "accumulator",
+    "arity_error": "matmul_add requires A, B and accumulator",
+    "checking": {
+      "visibility": "Public",
+      "element_bound": "Unbounded",
+      "argument_passing": [
+        "Borrow",
+        "Borrow",
+        "Borrow"
+      ],
+      "trap": "GPU intrinsic matmul_add",
+      "docs": [],
+      "export_in_checking": true,
+      "export_at_root": true
+    }
+  }
+]

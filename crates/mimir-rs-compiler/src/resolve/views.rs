@@ -124,22 +124,38 @@ impl Resolver {
         let E::Call(callee, args) = &e.kind else {
             return Ok(None);
         };
-        if !matches!(&callee.kind, E::Path(path) if path == &["tile_copy"]) {
+        use mimir_ir::operations::{OperandType, TILE_COPY};
+        if !matches!(&callee.kind, E::Path(path) if path.as_slice() == [TILE_COPY.name]) {
             return Ok(None);
         }
-        if args.len() != 2 {
-            return Err(self.error(&e.span, "tile_copy requires source and destination views"));
+        if args.len() != TILE_COPY.arity() {
+            return Err(self.error(&e.span, TILE_COPY.arity_error));
         }
         let source = self.local(&args[0])?;
         let destination = self.local(&args[1])?;
-        let (source_element, _) = self.tile_type(source, &args[0].span)?;
-        let (destination_element, access) = self.tile_type(destination, &args[1].span)?;
-        if source_element != destination_element {
-            return Err(self.error(&e.span, "tile copy element types must match"));
-        }
-        if access != Mutability::Mutable {
-            return Err(self.error(&args[1].span, "tile copy requires a writable destination"));
-        }
+        let tile = |id, span| -> Result<OperandType> {
+            let (element, access) = self.tile_type(id, span)?;
+            Ok(OperandType::MemoryTile {
+                element: element.into(),
+                access: if access == Mutability::Mutable {
+                    mimir_ir::flat::Access::ReadWrite
+                } else {
+                    mimir_ir::flat::Access::Read
+                },
+                space: None,
+            })
+        };
+        TILE_COPY
+            .check(&[
+                tile(source, &args[0].span)?,
+                tile(destination, &args[1].span)?,
+            ])
+            .map_err(|error| {
+                self.error(
+                    error.operand.map_or(&e.span, |index| &args[index].span),
+                    error.message,
+                )
+            })?;
         Ok(Some(MimirKernelStmt::TileCopy {
             source,
             destination,

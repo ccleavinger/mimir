@@ -386,8 +386,11 @@ impl Check<'_> {
                 for a in args {
                     values.push(self.expr(a)?);
                 }
-                if name == "matmul_add" {
-                    return Ok(values.get(2).copied().unwrap_or(Ty::Other));
+                if let Some(op) = mimir_ir::operations::operation(name) {
+                    return Ok(op
+                        .result_from
+                        .and_then(|index| values.get(index).copied())
+                        .unwrap_or(Ty::Other));
                 }
                 // Scalar intrinsics preserve their argument primitive. Detailed
                 // intrinsic arity/type rules remain in the existing resolver.

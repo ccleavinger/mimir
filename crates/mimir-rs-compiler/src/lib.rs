@@ -10,5 +10,3 @@ mod syntax;
 
 mod source;
 pub use source::SourceFunction;
-
-pub mod checking;

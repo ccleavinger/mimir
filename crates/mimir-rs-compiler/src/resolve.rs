@@ -36,25 +36,12 @@ pub(crate) struct Resolver {
 }
 
 impl Resolver {
-    fn capability_kind(name: &str) -> Option<mimir_ir::flat::CapabilityKind> {
-        use mimir_ir::flat::CapabilityKind::*;
-        Some(match name {
-            "TileCopy" => TileCopy,
-            "CpAsync" => CpAsync,
-            "Tma" => Tma,
-            "Wmma" => Wmma,
-            "MmaSync" => MmaSync,
-            "Wgmma" => Wgmma,
-            "Tcgen05" => Tcgen05,
-            "CooperativeMatrix" => CooperativeMatrix,
-            _ => return None,
-        })
-    }
     fn capability_statement(&mut self, e: &syntax::Expr) -> Result<Option<MimirKernelStmt>> {
         let E::Call(callee, args) = &e.kind else {
             return Ok(None);
         };
-        if matches!(&callee.kind,E::Path(path) if path == &["device","unsupported"]) {
+        let checking = mimir_ir::engines::ENGINE_CHECKING;
+        if matches!(&callee.kind, E::Path(path) if path.as_slice() == [checking.module, checking.unsupported]) {
             if args.len() != 1 {
                 return Err(self.error(&e.span, "unsupported requires a message"));
             }
@@ -66,7 +53,7 @@ impl Resolver {
             return Ok(Some(MimirKernelStmt::CompileError(message.value())));
         }
         if let E::Field(receiver, method) = &callee.kind {
-            if method == "require" {
+            if method == checking.require {
                 if !args.is_empty() {
                     return Err(self.error(&e.span, "require takes no arguments"));
                 }
@@ -528,14 +515,9 @@ impl Resolver {
                             self.error(&s.span, "capability queries require the builtin engine")
                         );
                     }
-                    let capability = Self::capability_kind(instruction)
+                    let capability = mimir_ir::engines::capability(instruction)
                         .ok_or_else(|| self.error(&s.span, "unknown instruction capability"))?;
-                    if engine
-                        != if capability.is_copy() {
-                            "copy_engine"
-                        } else {
-                            "matrix_engine"
-                        }
+                    if engine != mimir_ir::engines::engine_for(capability).name
                     {
                         return Err(self.error(
                             &s.span,

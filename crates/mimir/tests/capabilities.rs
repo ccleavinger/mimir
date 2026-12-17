@@ -859,3 +859,43 @@ fn generic_callees_are_cloned_per_surviving_constant_tuple() {
     mimir_codegen_ptx::compile(&module, &spec).unwrap();
     mimir_codegen_spirv::compile(&module, &spec, [1; 3]).unwrap();
 }
+
+#[test]
+fn generated_engine_queries_bind_all_builtin_witnesses() {
+    // Each kernel goes through Rust checking and the GPU resolver. Inspect
+    // unspecialized IR so target capabilities cannot hide a mapping error.
+    macro_rules! check {
+        ($engine:ident, $kind:ident) => {{
+            #[mimir_global]
+            fn query() {
+                match $engine.capability::<$kind>() {
+                    Capability::Capable(witness) => {
+                        witness.require();
+                    }
+                    Capability::Fallback => {}
+                }
+            }
+
+            let handle = source(query);
+            let routine = &handle.ir().module().kernels[handle.index()].routine;
+            assert!(routine.body.blocks.iter().any(|block| matches!(
+                block.terminator,
+                Terminator::SwitchCap { capability: CapabilityKind::$kind, .. }
+            )));
+            assert!(routine.body.blocks.iter().flat_map(|block| &block.instructions).any(
+                |instruction| matches!(instruction, Instruction::RequireCapability {
+                    capability: CapabilityKind::$kind, ..
+                })
+            ));
+        }};
+    }
+
+    check!(copy_engine, TileCopy);
+    check!(copy_engine, CpAsync);
+    check!(copy_engine, Tma);
+    check!(matrix_engine, Wmma);
+    check!(matrix_engine, MmaSync);
+    check!(matrix_engine, Wgmma);
+    check!(matrix_engine, Tcgen05);
+    check!(matrix_engine, CooperativeMatrix);
+}

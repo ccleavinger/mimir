@@ -164,16 +164,23 @@ pub fn subgroup_matrices_are_uniform(routine: &Routine) -> bool {
             .arguments
             .iter()
             .all(|id| !tile_values.contains(id) || !varying.contains(id))
-            && block.instructions.iter().all(|inst| match inst {
-                Instruction::Value { result, .. } if tile_values.contains(result) => {
-                    !varying.contains(result)
-                }
-                Instruction::MatStore { .. } | Instruction::TileCopy { .. } => !divergent
-                    .contains(&block.id)
+            && block.instructions.iter().all(|inst| {
+                let uniform = || {
+                    !divergent.contains(&block.id)
                     && inst.operands().iter().all(
                         |operand| !matches!(operand, Operand::Value(id) if varying.contains(id)),
-                    ),
-                _ => true,
+                    )
+                };
+                match inst {
+                    Instruction::Value { result, .. } if tile_values.contains(result) => {
+                        !varying.contains(result)
+                    }
+                    Instruction::MatStore { .. } => uniform(),
+                    Instruction::TileCopy { .. } => {
+                        crate::operations::TILE_COPY.collective.is_none() || uniform()
+                    }
+                    _ => true,
+                }
             })
     })
 }

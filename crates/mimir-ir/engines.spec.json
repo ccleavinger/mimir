@@ -1,0 +1,94 @@
+{
+  "checking": {
+    "module": "device",
+    "capability_type": "Capability",
+    "capable_variant": "Capable",
+    "fallback_variant": "Fallback",
+    "query": "capability",
+    "query_receiver": "Borrow",
+    "query_trap": "GPU capability query",
+    "require": "require",
+    "require_receiver": "Borrow",
+    "require_trap": "GPU capability witness",
+    "unsupported": "unsupported",
+    "unsupported_trap": "GPU specialization failure",
+    "sealed_module": "sealed",
+    "sealed_trait": "Instruction",
+    "witness_field": "_private",
+    "copy_capability": true,
+    "copy_witnesses": true,
+    "export_symbols": true,
+    "export_module": true,
+    "matrix_trap": "CUDA warp matrix intrinsic"
+  },
+  "engines": [
+    {
+      "name": "copy_engine",
+      "rust_type": "CopyEngine",
+      "rust_bound": "CopyInstruction",
+      "family": "Copy",
+      "capabilities": [
+        {
+          "kind": "TileCopy"
+        },
+        {
+          "kind": "CpAsync"
+        },
+        {
+          "kind": "Tma"
+        }
+      ]
+    },
+    {
+      "name": "matrix_engine",
+      "rust_type": "MatrixEngine",
+      "rust_bound": "MatrixInstruction",
+      "family": "Matrix",
+      "capabilities": [
+        {
+          "kind": "Wmma",
+          "methods": [
+            {
+              "name": "mma_f16_m16n16k16",
+              "input": "F16",
+              "checking": {
+                "operation": "matmul_add",
+                "receiver": "Borrow"
+              }
+            }
+          ]
+        },
+        {
+          "kind": "MmaSync",
+          "methods": [
+            {
+              "name": "mma_f16_m16n8k16",
+              "input": "F16",
+              "checking": {
+                "operation": "matmul_add",
+                "receiver": "Borrow"
+              }
+            },
+            {
+              "name": "mma_bf16_m16n8k16",
+              "input": "BF16",
+              "checking": {
+                "operation": "matmul_add",
+                "receiver": "Borrow"
+              }
+            }
+          ]
+        },
+        {
+          "kind": "Wgmma"
+        },
+        {
+          "kind": "Tcgen05"
+        },
+        {
+          "kind": "CooperativeMatrix"
+        }
+      ]
+    }
+  ]
+}

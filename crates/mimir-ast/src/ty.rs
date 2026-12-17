@@ -8,6 +8,19 @@ pub enum PrimitiveTy {
     Bool,
 }
 
+impl From<PrimitiveTy> for mimir_ir::flat::ScalarType {
+    fn from(ty: PrimitiveTy) -> Self {
+        match ty {
+            PrimitiveTy::Int32 => Self::I32,
+            PrimitiveTy::Uint32 => Self::U32,
+            PrimitiveTy::Float32 => Self::F32,
+            PrimitiveTy::Float16 => Self::F16,
+            PrimitiveTy::BFloat16 => Self::BF16,
+            PrimitiveTy::Bool => Self::Bool,
+        }
+    }
+}
+
 impl PrimitiveTy {
     pub fn is_numeric(self) -> bool {
         self != Self::Bool

@@ -134,15 +134,15 @@ fn grammar<'a>() -> impl Parser<'a, &'a [Token], Block, extra::Err<Rich<'a, Toke
             .clone()
             .filter(|s: &Stmt| matches!(s.kind, Statement::Capability { .. }))
             .map(|s| vec![s]));
-        let capable_arm = word("Capability")
+        let capable_arm = word(mimir_ir::engines::ENGINE_CHECKING.capability_type)
             .ignore_then(separator.clone())
-            .ignore_then(word("Capable"))
+            .ignore_then(word(mimir_ir::engines::ENGINE_CHECKING.capable_variant))
             .ignore_then(ident.delimited_by(symbol('('), symbol(')')))
             .then_ignore(symbol('=').then(symbol('>')))
             .then(arm_body.clone());
-        let fallback_arm = word("Capability")
+        let fallback_arm = word(mimir_ir::engines::ENGINE_CHECKING.capability_type)
             .ignore_then(separator.clone())
-            .ignore_then(word("Fallback"))
+            .ignore_then(word(mimir_ir::engines::ENGINE_CHECKING.fallback_variant))
             .ignore_then(symbol('=').then(symbol('>')))
             .ignore_then(arm_body);
         let arms = capable_arm
@@ -159,7 +159,7 @@ fn grammar<'a>() -> impl Parser<'a, &'a [Token], Block, extra::Err<Rich<'a, Toke
         let capability = word("match")
             .ignore_then(ident)
             .then_ignore(symbol('.'))
-            .then_ignore(word("capability"))
+            .then_ignore(word(mimir_ir::engines::ENGINE_CHECKING.query))
             .then_ignore(separator)
             .then_ignore(symbol('<'))
             .then(ident)

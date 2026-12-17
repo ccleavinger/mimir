@@ -63,8 +63,6 @@ pub use mimir_runtime::{
     FloatControlsIndependence, VulkanCapabilities,
 };
 
-pub use checking::{
-    Accumulator, Layout, MatrixA, MatrixB, MemTile, RegTile, matmul_add, tile_copy,
-};
+mimir_macros::__export_checking_tiles!(checking);
 
-pub use checking::device;
+mimir_macros::__export_checking_api!();

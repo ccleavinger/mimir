@@ -1,5 +1,8 @@
 //! Type, scope and mutability checks implemented as a kernel AST pass.
-use mimir_ir::flat::{CapabilityKind, MatrixRole};
+use mimir_ir::{
+    flat::{Access, CapabilityKind, MatrixRole},
+    operations::{MATMUL_ADD, OperandType, TILE_COPY},
+};
 
 use crate::{
     AssignTarget, ConstExpr, Intrinsic, IntrinsicReport, KernelAstPass, KernelParamTy, Literal,
@@ -24,6 +27,27 @@ enum Ty {
     RegTile(PrimitiveTy, MatrixRole),
     Scalar(PrimitiveTy),
     Array(PrimitiveTy),
+}
+
+impl Ty {
+    fn operand(self, access: Mutability) -> OperandType {
+        match self {
+            Self::Tile(element) => OperandType::MemoryTile {
+                element: element.into(),
+                access: if access == Mutability::Mutable {
+                    Access::ReadWrite
+                } else {
+                    Access::Read
+                },
+                space: None,
+            },
+            Self::RegTile(element, role) => OperandType::RegisterTile {
+                element: element.into(),
+                role,
+            },
+            _ => OperandType::Other,
+        }
+    }
 }
 
 /// Type, scope and mutability validation. A kernel visit resets all state, so
@@ -195,8 +219,9 @@ impl KernelAstPass for ValidityPass {
                         accumulator,
                         cuda_witness,
                     } => {
-                        let ta = self.lookup(*a, span)?.0;
-                        let tb = self.lookup(*b, span)?.0;
+                        let a_ty = self.lookup(*a, span)?;
+                        let b_ty = self.lookup(*b, span)?;
+                        let acc_ty = self.lookup(*accumulator, span)?;
                         if let Some((witness, capability)) = cuda_witness {
                             require(
                                 self.lookup(*witness, span)?.0 == Ty::Capability(*capability)
@@ -206,7 +231,7 @@ impl KernelAstPass for ValidityPass {
                                             | mimir_ir::flat::CapabilityKind::Wmma
                                     )
                                     && matches!(
-                                        ta,
+                                        a_ty.0,
                                         Ty::RegTile(
                                             PrimitiveTy::Float16 | PrimitiveTy::BFloat16,
                                             MatrixA
@@ -216,18 +241,19 @@ impl KernelAstPass for ValidityPass {
                                 "explicit CUDA matrix operations require the corresponding witness and 16-bit operands",
                             )?;
                         }
+                        let result = MATMUL_ADD
+                            .check(&[
+                                a_ty.0.operand(a_ty.1),
+                                b_ty.0.operand(b_ty.1),
+                                acc_ty.0.operand(acc_ty.1),
+                            ])
+                            .map_err(|err| error(span.clone(), err.message))?;
                         require(
-                            matches!((ta,tb),(Ty::RegTile(a,MatrixA),Ty::RegTile(b,MatrixB)) if a==b),
+                            matches!(result, Some(OperandType::RegisterTile {
+                                element: result_element, role: result_role,
+                            }) if result_element == (*element).into() && result_role == *role),
                             span,
-                            "matrix multiply requires matching A and B tiles",
-                        )?;
-                        require(
-                            self.lookup(*accumulator, span)?.0
-                                == Ty::RegTile(PrimitiveTy::Float32, Accumulator)
-                                && *role == Accumulator
-                                && *element == PrimitiveTy::Float32,
-                            span,
-                            "matrix multiply requires f32 accumulator",
+                            "matrix destination must match the operation result",
                         )?;
                     }
                     Alias(source) => require(
@@ -324,18 +350,14 @@ impl KernelAstPass for ValidityPass {
                 source,
                 destination,
             } => {
-                let (source_ty, _) = self.lookup(*source, span)?;
-                let (destination_ty, access) = self.lookup(*destination, span)?;
-                require(
-                    matches!((source_ty, destination_ty), (Ty::Tile(a), Ty::Tile(b)) if a == b),
-                    span,
-                    "tile copy requires matching element types",
-                )?;
-                require(
-                    access == Mutability::Mutable,
-                    span,
-                    "tile copy requires a writable destination",
-                )?;
+                let (source_ty, source_access) = self.lookup(*source, span)?;
+                let (destination_ty, destination_access) = self.lookup(*destination, span)?;
+                TILE_COPY
+                    .check(&[
+                        source_ty.operand(source_access),
+                        destination_ty.operand(destination_access),
+                    ])
+                    .map_err(|err| error(span.clone(), err.message))?;
             }
             MimirKernelStmt::TileStore { view, index, value } => {
                 let (ty, access) = self.lookup(*view, span)?;

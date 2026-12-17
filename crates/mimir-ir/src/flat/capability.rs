@@ -15,7 +15,10 @@ pub enum CapabilityKind {
 }
 impl CapabilityKind {
     pub fn is_copy(self) -> bool {
-        matches!(self, Self::TileCopy | Self::CpAsync | Self::Tma)
+        matches!(
+            crate::engines::engine_for(self).family,
+            crate::engines::EngineFamily::Copy
+        )
     }
 }
 /// Effective compiler/context support, not hardware advertisement. Explicitly
